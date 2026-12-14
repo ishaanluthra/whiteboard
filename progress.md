@@ -2,9 +2,9 @@
 
 Personal persistent brainstorming whiteboard: one board, auto-saved, opens in a
 window, run via the `whiteboard` command (`~/.local/bin/whiteboard` → `whiteboard.py`).
-Dark Tony-Stark HUD theme. Python + PyQt6, single file, no build step.
+Monochrome graphite HUD theme (gray, no blue). Python + PyQt6, single file, no build step.
 
-## Status: done (v1.1 — images + Paint tools)
+## Status: done (v1.2 — grayscale theme)
 
 - [x] Infinite canvas, dot grid, pan (middle/right/Space-drag), wheel-zoom at cursor
 - [x] Tools: Select (move, double-click text edit, Del), Pen, Eraser, Text (inline editor),

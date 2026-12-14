@@ -25,9 +25,10 @@ whiteboard --data PATH     # use PATH as the board file (tests/dev)
   items are shape-checked by `_valid_item`.
 - Autosave: `Canvas.changed` → debounced 250 ms `MainWindow.save_now`
   (items + view offset/zoom + settings + window geometry). Also saved on close.
-- Theme: dark Stark HUD (`#0a0e13` canvas, cyan `#22d3ee` accents, glowing stroke
-  underlay drawn in `draw_item`). Legacy ink `#232323` is remapped to `#e5e7eb` on load
-  (`LEGACY_INK_MAP`) — keep that when touching colors.
+- Theme: monochrome graphite HUD (`#0c0c0e` canvas, zinc-gray chrome, silver accents,
+  glowing stroke underlay drawn in `draw_item`). No blue anywhere in the UI — keep it that way.
+  Legacy ink `#232323` is remapped to `#e5e7eb` on load (`LEGACY_INK_MAP`), and a saved
+  blue-black bg `#0a0e13` migrates to `#0c0c0e` — keep those when touching colors.
 - Text editing: ONE persistent `_TextEditor` widget, shown/hidden per edit (never
   destroyed mid-event-loop — that aborted; see progress.md). Commit on focus-out,
   Esc cancels (event filter), Enter = newline; canvas keyboard shortcuts never see

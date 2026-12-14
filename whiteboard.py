@@ -33,10 +33,10 @@ from PyQt6.QtWidgets import (
 
 APP_NAME = "whiteboard"
 FORMAT_VERSION = 1
-BG = QColor("#0a0e13")
-GRID = QColor("#164e63")
+BG = QColor("#0c0c0e")          # neutral charcoal, no blue cast
+GRID = QColor("#26262b")
 DEFAULT_INK = "#e5e7eb"
-SWATCHES = ["#e5e7eb", "#22d3ee", "#f87171", "#34d399", "#fbbf24", "#a78bfa", "#fb923c", "#60a5fa"]
+SWATCHES = ["#fafafa", "#d4d4d8", "#f87171", "#fbbf24", "#4ade80", "#fb923c", "#e879f9", "#a1a1aa"]
 LEGACY_INK_MAP = {"#232323": "#e5e7eb"}  # pre-theme boards: near-black ink on dark canvas
 TOOLS = [
     ("select", "Select", "V", Qt.CursorShape.ArrowCursor),
@@ -237,7 +237,7 @@ class Canvas(QWidget):
         self._editing_index: int | None = None
         self.past: list[list[dict]] = []
         self.future = []
-        self.bg = "#0a0e13"  # board background colour (bucket on empty canvas), persisted
+        self.bg = "#0c0c0e"  # board background colour (bucket on empty canvas), persisted
         self._copy_buffer: dict | None = None
         self._spray_pts: list[list[float]] = []
         self.setAcceptDrops(True)
@@ -340,7 +340,7 @@ class Canvas(QWidget):
             self.draw_item(p, item)
             if i == self.selected and self.tool == "select":
                 bb = item_bbox(item)
-                pen = QPen(QColor("#22d3ee"))
+                pen = QPen(QColor("#d4d4d8"))
                 pen.setStyle(Qt.PenStyle.DashLine)
                 pen.setWidthF(1.5 / self.zoom)
                 p.setPen(pen)
@@ -568,7 +568,7 @@ class Canvas(QWidget):
             editor = _TextEditor(self)
             editor.setPlaceholderText("type…  (Enter = new line, Esc cancels)")
             editor.setFrameShape(editor.Shape.NoFrame)
-            editor.setStyleSheet("background: rgba(10,16,24,235); color: #e5e7eb; border: 1px dashed #22d3ee; selection-background-color: #155e75;")
+            editor.setStyleSheet("background: rgba(18,18,20,235); color: #e5e7eb; border: 1px dashed #a1a1aa; selection-background-color: #3f3f46;")
             editor.installEventFilter(self)
             editor.lost_focus.connect(self._on_editor_lost_focus)
             self._editor = editor
@@ -999,7 +999,7 @@ class MainWindow(QMainWindow):
         self.canvas.request_paste.connect(self.paste_from_clipboard)
         self.canvas.color_picked.connect(lambda _h: (self._refresh_swatches(), self.schedule_save()))
         self.status = QLabel("saved")
-        self.statusBar().setStyleSheet("QStatusBar{background:#0d131b;color:#7dd3fc;border-top:1px solid #164e63;font-size:11px} QLabel{color:#7dd3fc}")
+        self.statusBar().setStyleSheet("QStatusBar{background:#111113;color:#a1a1aa;border-top:1px solid #27272a;font-size:11px} QLabel{color:#a1a1aa}")
         self.statusBar().addPermanentWidget(self.status)
         self.canvas.selection_changed.connect(lambda _: self.refresh_status())
 
@@ -1029,7 +1029,8 @@ class MainWindow(QMainWindow):
             self.canvas.color = str(settings.get("color", DEFAULT_INK))
             self._refresh_swatches()
         if isinstance(settings.get("bg"), str) and settings["bg"]:
-            self.canvas.bg = settings["bg"]
+            # v1.1 default bg was blue-black; migrate that exact value to neutral charcoal
+            self.canvas.bg = "#0c0c0e" if settings["bg"] == "#0a0e13" else settings["bg"]
         if settings.get("width"):
             try:
                 self.canvas.stroke_width = int(settings["width"])
@@ -1047,14 +1048,14 @@ class MainWindow(QMainWindow):
         bar.setMovable(False)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, bar)
         bar.setStyleSheet(
-            "QToolBar{background:#0d131b;border-bottom:1px solid #164e63;spacing:3px;padding:4px}"
-            "QPushButton{background:#111a24;color:#cbd5e1;border:1px solid #1f2b36;border-radius:6px;padding:4px 8px;font-size:11px}"
-            "QPushButton:hover{border-color:#22d3ee;color:#a5f3fc}"
-            "QPushButton:checked{background:#083344;color:#22d3ee;border-color:#22d3ee}"
-            "QLabel{color:#7dd3fc;font-size:11px}"
-            "QSlider::groove:horizontal{height:4px;background:#1f2b36;border-radius:2px}"
-            "QSlider::handle:horizontal{background:#22d3ee;width:14px;height:14px;margin:-5px 0;border-radius:7px}"
-            "QSlider::handle:horizontal:hover{background:#67e8f9}"
+            "QToolBar{background:#111113;border-bottom:1px solid #27272a;spacing:3px;padding:4px}"
+            "QPushButton{background:#18181b;color:#d4d4d8;border:1px solid #27272a;border-radius:6px;padding:4px 8px;font-size:11px}"
+            "QPushButton:hover{border-color:#a1a1aa;color:#fafafa}"
+            "QPushButton:checked{background:#27272a;color:#fafafa;border-color:#d4d4d8}"
+            "QLabel{color:#a1a1aa;font-size:11px}"
+            "QSlider::groove:horizontal{height:4px;background:#27272a;border-radius:2px}"
+            "QSlider::handle:horizontal{background:#d4d4d8;width:14px;height:14px;margin:-5px 0;border-radius:7px}"
+            "QSlider::handle:horizontal:hover{background:#fafafa}"
         )
         self.tool_buttons = {}
         for key, label, shortcut_key, _cursor in TOOLS:
@@ -1146,7 +1147,7 @@ class MainWindow(QMainWindow):
     def _refresh_swatches(self):
         for hexcol, b in self.swatches:
             active = hexcol.lower() == self.canvas.color.lower()
-            border = "#22d3ee" if active else "transparent"
+            border = "#fafafa" if active else "transparent"
             b.setStyleSheet(f"background:{hexcol};border-radius:9px;border:2px solid {border};")
 
     def _on_width(self, value):
