@@ -1,0 +1,985 @@
+#!/usr/bin/env python3
+"""whiteboard — one persistent brainstorming whiteboard. No files-to-open, no multiple boards.
+
+Run it (`whiteboard`), draw/write, close it. Everything is auto-saved to a single
+JSON file and restored exactly where you left it next time.
+
+Data: $XDG_DATA_HOME/whiteboard/board.json  (default ~/.local/share/whiteboard/board.json)
+Override for testing: WHITEBOARD_DATA=/path/to/board.json
+"""
+import argparse
+import copy
+import json
+import math
+import os
+import sys
+from pathlib import Path
+
+from PyQt6.QtCore import QPointF, QSizeF, Qt, QRectF, pyqtSignal
+from PyQt6.QtGui import (
+    QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen,
+)
+from PyQt6.QtWidgets import (
+    QApplication, QColorDialog, QFileDialog, QLabel, QMainWindow,
+    QPlainTextEdit, QPushButton, QSlider, QToolBar, QWidget,
+)
+
+APP_NAME = "whiteboard"
+FORMAT_VERSION = 1
+BG = QColor("#0a0e13")
+GRID = QColor("#164e63")
+DEFAULT_INK = "#e5e7eb"
+SWATCHES = ["#e5e7eb", "#22d3ee", "#f87171", "#34d399", "#fbbf24", "#a78bfa", "#fb923c", "#60a5fa"]
+LEGACY_INK_MAP = {"#232323": "#e5e7eb"}  # pre-theme boards: near-black ink on dark canvas
+TOOLS = [
+    ("select", "Select", "V", Qt.CursorShape.ArrowCursor),
+    ("pen", "Pen", "P", Qt.CursorShape.CrossCursor),
+    ("eraser", "Eraser", "E", Qt.CursorShape.CrossCursor),
+    ("text", "Text", "T", Qt.CursorShape.IBeamCursor),
+    ("line", "Line", "L", Qt.CursorShape.CrossCursor),
+    ("rect", "Rect", "R", Qt.CursorShape.CrossCursor),
+    ("ellipse", "Ellipse", "O", Qt.CursorShape.CrossCursor),
+]
+
+
+def dist_point_segment(p: QPointF, a: QPointF, b: QPointF) -> float:
+    ax, ay, bx, by, px, py = a.x(), a.y(), b.x(), b.y(), p.x(), p.y()
+    dx, dy = bx - ax, by - ay
+    if dx == 0 and dy == 0:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def item_bbox(item: dict) -> QRectF:
+    t = item["type"]
+    if t == "stroke":
+        pts = [QPointF(*p) for p in item["points"]]
+        xs = [p.x() for p in pts]; ys = [p.y() for p in pts]
+        r = QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+        pad = item.get("width", 3) / 2 + 2
+        return r.adjusted(-pad, -pad, pad, pad)
+    if t in ("line",):
+        (x1, y1), (x2, y2) = item["p1"], item["p2"]
+        pad = item.get("width", 3) / 2 + 2
+        return QRectF(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1)).adjusted(-pad, -pad, pad, pad)
+    if t in ("rect", "ellipse"):
+        x, y, w, h = item["rect"]
+        pad = item.get("width", 3) / 2 + 2
+        return QRectF(x, y, w, h).adjusted(-pad, -pad, pad, pad)
+    if t == "text":
+        font = QFont("Sans Serif", item.get("size", 20))
+        fm = QFontMetrics(font)
+        lines = str(item.get("text", "")).split("\n") or [""]
+        w = max((fm.horizontalAdvance(line) for line in lines), default=10)
+        return QRectF(item["pos"][0], item["pos"][1], max(w, 10), fm.lineSpacing() * len(lines))
+    return QRectF()
+
+
+def hit_test(item: dict, scene_p: QPointF, tol: float) -> bool:
+    t = item["type"]
+    bb = item_bbox(item)
+    if not bb.adjusted(-tol, -tol, tol, tol).contains(scene_p):
+        return False
+    if t == "stroke":
+        pts = [QPointF(*p) for p in item["points"]]
+        thresh = max(tol, item.get("width", 3) / 2)
+        if len(pts) == 1:
+            return math.hypot(scene_p.x() - pts[0].x(), scene_p.y() - pts[0].y()) <= thresh
+        return any(dist_point_segment(scene_p, pts[i], pts[i + 1]) <= thresh for i in range(len(pts) - 1))
+    if t == "line":
+        return dist_point_segment(scene_p, QPointF(*item["p1"]), QPointF(*item["p2"])) <= max(tol, item.get("width", 3) / 2)
+    if t == "text":
+        return bb.adjusted(-tol, -tol, tol, tol).contains(scene_p)
+    if t == "rect":
+        x, y, w, h = item["rect"]
+        # interior counts so thin outlines are easy to grab
+        return x - tol <= scene_p.x() <= x + w + tol and y - tol <= scene_p.y() <= y + h + tol
+    if t == "ellipse":
+        x, y, w, h = item["rect"]
+        if w <= 0 or h <= 0:
+            return False
+        cx, cy, rx, ry = x + w / 2, y + h / 2, w / 2 + tol, h / 2 + tol
+        return ((scene_p.x() - cx) / rx) ** 2 + ((scene_p.y() - cy) / ry) ** 2 <= 1.0
+    return False
+
+
+class _TextEditor(QPlainTextEdit):
+    lost_focus = pyqtSignal()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.lost_focus.emit()
+
+
+class Canvas(QWidget):
+    changed = pyqtSignal()          # items mutated -> autosave
+    selection_changed = pyqtSignal(object)
+    request_export = pyqtSignal()
+    request_save = pyqtSignal()
+    request_zoom = pyqtSignal(float)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.items: list[dict] = []
+        self.tool = "pen"
+        self.color = DEFAULT_INK
+        self.stroke_width = 4
+        self.zoom = 1.0
+        self.offset = QPointF(0, 0)  # scene coords visible at viewport (0,0)
+        self.selected: int | None = None
+        self._drag_pts: list[QPointF] = []
+        self._shape_start: QPointF | None = None
+        self._preview: dict | None = None
+        self._moving: QPointF | None = None
+        self._move_start_pos = None
+        self._move_original = None
+        self._panning: QPointF | None = None
+        self._panning_offset = None
+        self._space_down = False
+        self._erase_snapshot_taken = False
+        self._text_editor: QPlainTextEdit | None = None
+        self._editing_index: int | None = None
+        self.past: list[list[dict]] = []
+        self.future: list[list[dict]] = []
+
+    # ---------- coordinate helpers ----------
+    def to_scene(self, widget_p: QPointF) -> QPointF:
+        return widget_p / self.zoom + self.offset
+
+    def to_widget(self, scene_p: QPointF) -> QPointF:
+        return (scene_p - self.offset) * self.zoom
+
+    def visible_scene_rect(self) -> QRectF:
+        return QRectF(self.offset, QSizeF(self.width() / self.zoom, self.height() / self.zoom))
+
+    # ---------- history ----------
+    def push_history(self):
+        self.past.append(copy.deepcopy(self.items))
+        if len(self.past) > 100:
+            self.past.pop(0)
+        self.future.clear()
+
+    def undo(self):
+        if self._drag_pts or self._moving is not None or self._preview is not None:
+            return
+        if not self.past:
+            return
+        self.future.append(copy.deepcopy(self.items))
+        self.items = self.past.pop()
+        self.selected = None
+        self.update(); self.changed.emit()
+
+    def redo(self):
+        if self._drag_pts or self._moving is not None or self._preview is not None:
+            return
+        if not self.future:
+            return
+        self.past.append(copy.deepcopy(self.items))
+        self.items = self.future.pop()
+        self.selected = None
+        self.update(); self.changed.emit()
+
+    def set_tool(self, tool: str):
+        self.tool = tool
+        cursor = next(c for k, _, _, c in TOOLS if k == tool)
+        self.setCursor(cursor)
+        self.selected = None if tool != "select" else self.selected
+        self.update()
+
+    def clear_all(self):
+        if not self.items:
+            return
+        self.push_history()
+        self.items = []
+        self.selected = None
+        self.update(); self.changed.emit()
+
+    def fit(self):
+        if not self.items or self.width() == 0:
+            self.offset, self.zoom = QPointF(0, 0), 1.0
+            self.update(); self.changed.emit(); return
+        bb = QRectF()
+        for it in self.items:
+            bb |= item_bbox(it)
+        if bb.isEmpty():
+            return
+        margin = 40
+        avail = QRectF(margin, margin, max(self.width() - 2 * margin, 10), max(self.height() - 2 * margin, 10))
+        z = min(avail.width() / max(bb.width(), 1), avail.height() / max(bb.height(), 1))
+        self.zoom = max(0.05, min(z, 4.0))
+        self.offset = bb.center() - QPointF(self.width() / (2 * self.zoom), self.height() / (2 * self.zoom))
+        self.update(); self.changed.emit()
+
+    # ---------- painting ----------
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), BG)
+        # dot grid (screen space, so dots stay round at any zoom)
+        spacing = 25 * self.zoom
+        if spacing >= 6:
+            vr = self.visible_scene_rect()
+            x0 = math.floor(vr.left() / 25) * 25
+            y0 = math.floor(vr.top() / 25) * 25
+            p.setPen(GRID)
+            y = y0
+            while y <= vr.bottom():
+                x = x0
+                while x <= vr.right():
+                    sp = self.to_widget(QPointF(x, y))
+                    p.drawPoint(sp)
+                    x += 25
+                y += 25
+        p.save()
+        p.scale(self.zoom, self.zoom)
+        p.translate(-self.offset.x(), -self.offset.y())
+        for i, item in enumerate(self.items):
+            self.draw_item(p, item)
+            if i == self.selected and self.tool == "select":
+                bb = item_bbox(item)
+                pen = QPen(QColor("#22d3ee"))
+                pen.setStyle(Qt.PenStyle.DashLine)
+                pen.setWidthF(1.5 / self.zoom)
+                p.setPen(pen)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(bb.adjusted(-4 / self.zoom, -4 / self.zoom, 4 / self.zoom, 4 / self.zoom))
+        if self._preview is not None:
+            self.draw_item(p, self._preview)
+        p.restore()
+
+    @staticmethod
+    def draw_item(p: QPainter, item: dict):
+        t = item["type"]
+        if t != "text":
+            # glow underlay: same geometry, wide translucent pen
+            glow = QColor(item.get("color", DEFAULT_INK)); glow.setAlpha(52)
+            gpen = QPen(glow); gpen.setWidthF(item.get("width", 3) * 2.6)
+            gpen.setCapStyle(Qt.PenCapStyle.RoundCap); gpen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(gpen); p.setBrush(Qt.BrushStyle.NoBrush)
+            Canvas._draw_geometry(p, item)
+        pen = QPen(QColor(item.get("color", DEFAULT_INK)))
+        pen.setWidthF(item.get("width", 3))
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        Canvas._draw_geometry(p, item) if t != "text" else Canvas._draw_text(p, item)
+
+    @staticmethod
+    def _draw_geometry(p: QPainter, item: dict):
+        t = item["type"]
+        if t == "stroke":
+            pts = [QPointF(*pt) for pt in item["points"]]
+            if len(pts) == 1:
+                r = item.get("width", 3) / 2
+                p.setBrush(p.pen().color())
+                p.drawEllipse(QRectF(pts[0].x() - r, pts[0].y() - r, 2 * r, 2 * r))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+            else:
+                path = QPainterPath(pts[0])
+                for pt in pts[1:]:
+                    path.lineTo(pt)
+                p.drawPath(path)
+        elif t == "line":
+            p.drawLine(QPointF(*item["p1"]), QPointF(*item["p2"]))
+        elif t == "rect":
+            x, y, w, h = item["rect"]
+            p.drawRect(QRectF(x, y, w, h))
+        elif t == "ellipse":
+            x, y, w, h = item["rect"]
+            p.drawEllipse(QRectF(x, y, w, h))
+        elif t == "text":
+            Canvas._draw_text(p, item)
+
+    @staticmethod
+    def _draw_text(p: QPainter, item: dict):
+        font = QFont("Sans Serif", item.get("size", 20))
+        p.setFont(font)
+        # pos is top-left; drawText(QPointF) takes a baseline point and
+        # does not break lines itself, so draw line by line.
+        fm = QFontMetrics(font)
+        for i, line in enumerate(str(item.get("text", "")).split("\n")):
+            p.drawText(QPointF(item["pos"][0], item["pos"][1] + fm.ascent() + i * fm.lineSpacing()), line)
+
+    def render_export(self, image_painter: QPainter, bb: QRectF, scale: float):
+        image_painter.save()
+        image_painter.scale(scale, scale)
+        image_painter.translate(-bb.x(), -bb.y())
+        for item in self.items:
+            self.draw_item(image_painter, item)
+        image_painter.restore()
+
+    # ---------- text editing (inline) ----------
+    def start_text_edit(self, scene_pos: QPointF, existing_index: int | None = None):
+        if self._text_editor is not None:
+            self.commit_text_edit()
+        existing = None
+        if existing_index is not None:
+            existing = self.items[existing_index]
+            scene_pos = QPointF(*existing["pos"])
+        # One persistent editor, hidden/shown per edit — never destroyed mid-loop.
+        editor = getattr(self, "_editor", None)
+        if editor is None:
+            editor = _TextEditor(self)
+            editor.setPlaceholderText("type…  (Enter = new line, Esc cancels)")
+            editor.setFrameShape(editor.Shape.NoFrame)
+            editor.setStyleSheet("background: rgba(10,16,24,235); color: #e5e7eb; border: 1px dashed #22d3ee; selection-background-color: #155e75;")
+            editor.installEventFilter(self)
+            editor.lost_focus.connect(self._on_editor_lost_focus)
+            self._editor = editor
+        font = QFont("Sans Serif", max(8, int(round((existing or {}).get("size", 12 + self.stroke_width) * self.zoom))))
+        editor.setFont(font)
+        editor.setPlainText(str(existing.get("text", "")) if existing else "")
+        wp = self.to_widget(scene_pos)
+        editor.move(int(wp.x()), int(wp.y()))
+        need_w = int(item_bbox(existing).width() * self.zoom) + 24 if existing else 220
+        editor.resize(max(220, need_w), max(60, int(28 * self.zoom)))
+        orig_text = str(existing.get("text", "")) if existing else None
+        self._text_editor = editor
+        self._editing_index = existing_index
+        editor.show(); editor.setFocus()
+        editor.selectAll()
+
+        def finish(commit=True, _orig=orig_text, _idx=existing_index):
+            if self._text_editor is not editor:
+                return
+            text = editor.toPlainText().rstrip()
+            self._text_editor = None
+            self._editing_index = None
+            self._finish_text = None
+            editor.hide()  # reused next edit; hide() focus-out is now a no-op (guard above)
+            self.setFocus()
+            if not commit:
+                return
+            if _idx is not None:
+                if text.strip():
+                    if text != _orig:
+                        self.push_history()
+                        self.items[_idx]["text"] = text  # keep the item's own colour
+                        self.changed.emit()
+                else:
+                    self.push_history()
+                    del self.items[_idx]
+                    self.selected = None
+                    self.changed.emit()
+            elif text.strip():
+                self.push_history()
+                self.items.append({
+                    "type": "text", "pos": [scene_pos.x(), scene_pos.y()],
+                    "text": text, "color": self.color, "size": 12 + self.stroke_width,
+                })
+                self.selected = len(self.items) - 1
+                self.selection_changed.emit(self.selected)
+                self.changed.emit()
+            self.update()
+
+        self._finish_text = finish  # used by eventFilter / focus-out
+
+    def _on_editor_lost_focus(self):
+        if self._text_editor is not None:
+            f = getattr(self, "_finish_text", None)
+            if f:
+                f(True)
+
+    def commit_text_edit(self):
+        f = getattr(self, "_finish_text", None)
+        if f:
+            f(True)
+
+    def eventFilter(self, obj, event):
+        from PyQt6.QtCore import QEvent
+        if obj is self._text_editor and event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                f = getattr(self, "_finish_text", None)
+                if f:
+                    f(False)
+                return True
+        return super().eventFilter(obj, event)
+
+    # ---------- mouse ----------
+    def pick(self, scene_p: QPointF) -> int | None:
+        tol = 8 / self.zoom
+        for i in range(len(self.items) - 1, -1, -1):
+            if hit_test(self.items[i], scene_p, tol):
+                return i
+        return None
+
+    def mousePressEvent(self, event):
+        self.setFocus()
+        wp = event.position()
+        sp = self.to_scene(wp)
+        # pan: middle button, or space held, or right button in select/pen? (keep right for pan too)
+        if event.button() == Qt.MouseButton.MiddleButton or self._space_down or event.button() == Qt.MouseButton.RightButton:
+            self._panning = wp
+            self._panning_offset = QPointF(self.offset)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            return
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if self.tool == "pen":
+            self._drag_pts = [sp]
+        elif self.tool == "eraser":
+            self._erase_snapshot_taken = False
+            self.erase_at(sp)
+        elif self.tool == "text":
+            self.start_text_edit(sp)
+        elif self.tool in ("line", "rect", "ellipse"):
+            self._shape_start = sp
+            self._preview = None
+        elif self.tool == "select":
+            idx = self.pick(sp)
+            self.selected = idx
+            self.selection_changed.emit(idx)
+            if idx is not None:
+                self._moving = sp
+                self._move_original = copy.deepcopy(self.items[idx])
+                self._move_start_pos = copy.deepcopy(self.items[idx])
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        wp = event.position()
+        sp = self.to_scene(wp)
+        if self._panning is not None:
+            self.offset = self._panning_offset - (wp - self._panning) / self.zoom
+            self.update()
+            return
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            if self.tool == "pen" and self._drag_pts:
+                if (sp - self._drag_pts[-1]).manhattanLength() > 1.5 / self.zoom or len(self._drag_pts) < 2:
+                    self._drag_pts.append(sp)
+                    self._preview = {"type": "stroke", "points": [[p.x(), p.y()] for p in self._drag_pts],
+                                     "color": self.color, "width": self.stroke_width}
+                    self.update()
+            elif self.tool == "eraser":
+                self.erase_at(sp)
+            elif self.tool in ("line", "rect", "ellipse") and self._shape_start is not None:
+                self._preview = self.make_shape(self._shape_start, sp, event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                self.update()
+            elif self.tool == "select" and self._moving is not None and self.selected is not None:
+                delta = sp - self._moving
+                if delta.manhattanLength() > 0:
+                    self.move_item(self.selected, delta)
+                    self._moving = sp
+                    self.update()
+
+    def make_shape(self, a: QPointF, b: QPointF, constrain: bool) -> dict:
+        if self.tool == "line":
+            if constrain:
+                ang = math.atan2(b.y() - a.y(), b.x() - a.x())
+                snapped = round(ang / (math.pi / 4)) * (math.pi / 4)
+                length = math.hypot(b.x() - a.x(), b.y() - a.y())
+                b = QPointF(a.x() + length * math.cos(snapped), a.y() + length * math.sin(snapped))
+            return {"type": "line", "p1": [a.x(), a.y()], "p2": [b.x(), b.y()],
+                    "color": self.color, "width": self.stroke_width}
+        x, y = min(a.x(), b.x()), min(a.y(), b.y())
+        w, h = abs(b.x() - a.x()), abs(b.y() - a.y())
+        if constrain:
+            s = max(w, h)
+            w = h = s
+        return {"type": self.tool, "rect": [x, y, w, h], "color": self.color, "width": self.stroke_width}
+
+    def move_item(self, idx: int, delta: QPointF):
+        item = self.items[idx]
+        t = item["type"]
+        if t == "stroke":
+            item["points"] = [[p[0] + delta.x(), p[1] + delta.y()] for p in item["points"]]
+        elif t == "line":
+            item["p1"] = [item["p1"][0] + delta.x(), item["p1"][1] + delta.y()]
+            item["p2"] = [item["p2"][0] + delta.x(), item["p2"][1] + delta.y()]
+        elif t in ("rect", "ellipse"):
+            item["rect"][0] += delta.x(); item["rect"][1] += delta.y()
+        elif t == "text":
+            item["pos"][0] += delta.x(); item["pos"][1] += delta.y()
+
+    def erase_at(self, sp: QPointF):
+        tol = max(10 / self.zoom, self.stroke_width / 2)
+        hits = [i for i, it in enumerate(self.items) if hit_test(it, sp, tol)]
+        if not hits:
+            return
+        if not self._erase_snapshot_taken:
+            self.push_history()
+            self._erase_snapshot_taken = True
+        if self.selected is not None:
+            if self.selected in hits:
+                self.selected = None
+            else:
+                self.selected -= sum(1 for h in hits if h < self.selected)
+        self.items = [it for i, it in enumerate(self.items) if i not in set(hits)]
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        if self._panning is not None and event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
+            self._panning = None
+            cursor = next(c for k, _, _, c in TOOLS if k == self.tool)
+            self.setCursor(cursor)
+            self.changed.emit()  # persist viewport
+            return
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if self.tool == "pen" and self._drag_pts:
+            pts = [[p.x(), p.y()] for p in self._drag_pts]
+            self._drag_pts = []
+            self._preview = None
+            if pts:
+                self.push_history()
+                self.items.append({"type": "stroke", "points": pts, "color": self.color, "width": self.stroke_width})
+                self.changed.emit()
+            self.update()
+        elif self.tool == "eraser":
+            if self._erase_snapshot_taken:
+                self.changed.emit()
+            self._erase_snapshot_taken = False
+        elif self.tool in ("line", "rect", "ellipse") and self._shape_start is not None:
+            if self._preview is not None:
+                bb = item_bbox(self._preview)
+                if self._preview["type"] == "line":
+                    if math.hypot(bb.width(), bb.height()) > 2 / self.zoom:
+                        self.push_history()
+                        self.items.append(self._preview)
+                        self.changed.emit()
+                elif bb.width() > 2 / self.zoom and bb.height() > 2 / self.zoom:
+                    self.push_history()
+                    self.items.append(self._preview)
+                    self.changed.emit()
+            self._preview = None
+            self._shape_start = None
+            self.update()
+        elif self.tool == "select" and self._moving is not None:
+            if self._move_original is not None and self.selected is not None:
+                if self.items[self.selected] != self._move_original:
+                    # snapshot the pre-drag state (move_item has already mutated items,
+                    # so rebuild: undo the drag by restoring, snapshot, redo drag)
+                    after = copy.deepcopy(self.items)
+                    self.items[self.selected] = copy.deepcopy(self._move_original)
+                    self.push_history()
+                    self.items = after
+                    self.changed.emit()
+                else:
+                    self.future.clear()
+            self._moving = None
+            self._move_original = None
+            self.update()
+
+    def mouseDoubleClickEvent(self, event):
+        if self.tool == "select":
+            sp = self.to_scene(event.position())
+            idx = self.pick(sp)
+            if idx is not None and self.items[idx]["type"] == "text":
+                self.selected = idx
+                self.start_text_edit(sp, existing_index=idx)
+
+    def wheelEvent(self, event):
+        # wheel zooms at cursor (Ctrl not required); vertical/horizontal both zoom
+        steps = event.angleDelta().y() / 120.0
+        if steps == 0:
+            steps = event.angleDelta().x() / 120.0
+        if steps == 0:
+            return
+        wp = event.position()
+        scene_before = self.to_scene(wp)
+        factor = 1.12 ** steps
+        self.zoom = max(0.05, min(8.0, self.zoom * factor))
+        self.offset = scene_before - wp / self.zoom
+        self.update()
+        self.changed.emit()  # debounced by caller via save timer
+
+    def keyPressEvent(self, event):
+        # Canvas-level keys only: when the inline text editor has focus, keystrokes
+        # go to it, never here — so typing "pen" in a text box works.
+        mods = event.modifiers()
+        key = event.key()
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            if key == Qt.Key.Key_Z and not (mods & Qt.KeyboardModifier.ShiftModifier):
+                self.undo(); return
+            if key in (Qt.Key.Key_Z, Qt.Key.Key_Y):
+                self.redo(); return
+            if key in (Qt.Key.Key_Equal, Qt.Key.Key_Plus):
+                self.request_zoom.emit(1.15); return
+            if key == Qt.Key.Key_Minus:
+                self.request_zoom.emit(1 / 1.15); return
+            if key == Qt.Key.Key_0:
+                self.fit(); self.changed.emit(); return
+            if key == Qt.Key.Key_E:
+                self.request_export.emit(); return
+            if key == Qt.Key.Key_S:
+                self.request_save.emit(); return
+            return
+        letter_tools = {Qt.Key.Key_V: "select", Qt.Key.Key_P: "pen", Qt.Key.Key_E: "eraser",
+                        Qt.Key.Key_T: "text", Qt.Key.Key_L: "line", Qt.Key.Key_R: "rect", Qt.Key.Key_O: "ellipse"}
+        if key in letter_tools:
+            self.set_tool(letter_tools[key])
+            self.selection_changed.emit(self.selected)  # let toolbar sync via MainWindow poll below
+            win = self.window()
+            if hasattr(win, "_sync_tool_buttons"):
+                win._sync_tool_buttons()
+            return
+        if key == Qt.Key.Key_F:
+            self.fit(); self.changed.emit(); return
+        if key == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self._space_down = True
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            return
+        if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self.selected is not None and self.tool in ("select", "pen"):
+            # only when not typing in the text editor (editor has focus then, not canvas)
+            self.push_history()
+            del self.items[self.selected]
+            self.selected = None
+            self.update(); self.changed.emit()
+            return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key.Key_Space:
+            self._space_down = False
+            cursor = next(c for k, _, _, c in TOOLS if k == self.tool)
+            self.setCursor(cursor)
+        super().keyReleaseEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.update()
+
+
+def data_path() -> Path:
+    env = os.environ.get("WHITEBOARD_DATA")
+    if env:
+        return Path(env).expanduser()
+    base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    return base / APP_NAME / "board.json"
+
+
+def _valid_item(it) -> bool:
+    """Shape-check one loaded item so a hand-mangled board file can't crash paint/hit-test."""
+    if not isinstance(it, dict):
+        return False
+    t = it.get("type")
+    try:
+        if t == "stroke":
+            return isinstance(it.get("points"), list) and len(it["points"]) > 0
+        if t == "text":
+            return isinstance(it.get("pos"), list) and isinstance(it.get("text"), str)
+        if t in ("rect", "ellipse"):
+            return isinstance(it.get("rect"), list) and len(it["rect"]) == 4
+        if t == "line":
+            return isinstance(it.get("p1"), list) and isinstance(it.get("p2"), list)
+    except Exception:
+        return False
+    return False
+
+
+class Store:
+    def __init__(self, path: Path):
+        self.path = path
+
+    def load(self) -> dict:
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or data.get("version") != FORMAT_VERSION or not isinstance(data.get("items"), list):
+                raise ValueError("bad format")
+            data["items"] = [it for it in data["items"] if _valid_item(it)]
+            if not isinstance(data.get("view"), dict):
+                data["view"] = {}
+            if not isinstance(data.get("settings"), dict):
+                data["settings"] = {}
+            return data
+        except FileNotFoundError:
+            return {"version": FORMAT_VERSION, "items": []}
+        except Exception:
+            backup = self.path.with_suffix(".json.corrupt.bak")
+            try:
+                self.path.rename(backup)
+            except OSError:
+                pass
+            return {"version": FORMAT_VERSION, "items": []}
+
+    def save(self, data: dict):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+            f.flush(); os.fsync(f.fileno())
+        tmp.replace(self.path)  # atomic
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, store: Store):
+        super().__init__()
+        self.store = store
+        self.setWindowTitle("WHITEBOARD // BRAINSTORM")
+        self.resize(1240, 800)
+        self.canvas = Canvas(self)
+        self.setCentralWidget(self.canvas)
+
+        from PyQt6.QtCore import QTimer
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(250)
+        self._save_timer.timeout.connect(self.save_now)
+        self.canvas.changed.connect(self.schedule_save)
+
+        self._build_toolbar()
+        self.canvas.request_export.connect(self.export_png)
+        self.canvas.request_save.connect(self.save_now)
+        self.canvas.request_zoom.connect(self.zoom_step)
+        self.status = QLabel("saved")
+        self.statusBar().setStyleSheet("QStatusBar{background:#0d131b;color:#7dd3fc;border-top:1px solid #164e63;font-size:11px} QLabel{color:#7dd3fc}")
+        self.statusBar().addPermanentWidget(self.status)
+        self.canvas.selection_changed.connect(lambda _: self.refresh_status())
+
+        data = store.load()
+        self.canvas.items = data.get("items", [])
+        for _it in self.canvas.items:  # remap pre-theme near-black ink onto the dark canvas
+            if _it.get("color") in LEGACY_INK_MAP:
+                _it["color"] = LEGACY_INK_MAP[_it["color"]]
+        view = data.get("view", {})
+        try:
+            self.canvas.zoom = float(view.get("zoom", 1.0))
+            off = view.get("offset", [0, 0])
+            self.canvas.offset = QPointF(float(off[0]), float(off[1]))
+        except Exception:
+            pass
+        geo = data.get("geometry")
+        if geo:
+            try:
+                self.restoreGeometry(bytes.fromhex(geo))
+            except Exception:
+                pass
+        # restore last tool settings
+        settings = data.get("settings", {})
+        if settings.get("color") in LEGACY_INK_MAP:
+            settings["color"] = LEGACY_INK_MAP[settings["color"]]
+        if settings.get("color"):
+            self.canvas.color = str(settings.get("color", DEFAULT_INK))
+            self._refresh_swatches()
+        if settings.get("width"):
+            try:
+                self.canvas.stroke_width = int(settings["width"])
+                self.size_slider.setValue(self.canvas.stroke_width)
+            except Exception:
+                pass
+        if not self.canvas.items:
+            # first run: polite empty hint via status only; canvas stays clean
+            self.canvas.offset = QPointF(0, 0)
+            self.canvas.zoom = 1.0
+        self.refresh_status(first=True)
+
+    def _build_toolbar(self):
+        bar = QToolBar("tools", self)
+        bar.setMovable(False)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, bar)
+        bar.setStyleSheet(
+            "QToolBar{background:#0d131b;border-bottom:1px solid #164e63;spacing:3px;padding:4px}"
+            "QPushButton{background:#111a24;color:#cbd5e1;border:1px solid #1f2b36;border-radius:6px;padding:4px 8px;font-size:11px}"
+            "QPushButton:hover{border-color:#22d3ee;color:#a5f3fc}"
+            "QPushButton:checked{background:#083344;color:#22d3ee;border-color:#22d3ee}"
+            "QLabel{color:#7dd3fc;font-size:11px}"
+            "QSlider::groove:horizontal{height:4px;background:#1f2b36;border-radius:2px}"
+            "QSlider::handle:horizontal{background:#22d3ee;width:14px;height:14px;margin:-5px 0;border-radius:7px}"
+            "QSlider::handle:horizontal:hover{background:#67e8f9}"
+        )
+        self.tool_buttons = {}
+        for key, label, shortcut_key, _cursor in TOOLS:
+            btn = QPushButton(label.upper(), bar)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # keep canvas shortcuts alive
+            btn.setCheckable(True)
+            btn.setToolTip(f"{label} ({shortcut_key})")
+            btn.clicked.connect(lambda _checked, k=key: self.pick_tool(k))
+            bar.addWidget(btn)
+            self.tool_buttons[key] = btn
+        bar.addSeparator()
+        self.swatches = []
+        for hexcol in SWATCHES:
+            b = QPushButton(bar)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setFixedSize(18, 18)
+            b.setToolTip(hexcol)
+            b.setStyleSheet(f"background:{hexcol};border-radius:9px;border:2px solid transparent;")
+            b.clicked.connect(lambda _c=False, h=hexcol: self.pick_color(h))
+            bar.addWidget(b)
+            self.swatches.append((hexcol, b))
+        custom = QPushButton("＋", bar)
+        custom.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        custom.setToolTip("Custom colour…")
+        custom.clicked.connect(self.pick_color_custom)
+        bar.addWidget(custom)
+        bar.addSeparator()
+        size_label = QLabel("SIZE", bar)
+        bar.addWidget(size_label)
+        self.size_slider = QSlider(Qt.Orientation.Horizontal, bar)
+        self.size_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.size_slider.setRange(1, 24)
+        self.size_slider.setValue(self.canvas.stroke_width)
+        self.size_slider.setFixedWidth(84)
+        self.size_slider.setToolTip("Stroke width (and text size grows with it)")
+        self.size_slider.valueChanged.connect(self._on_width)
+        bar.addWidget(self.size_slider)
+        self.width_label = QLabel(str(self.canvas.stroke_width), bar)
+        bar.addWidget(self.width_label)
+        bar.addSeparator()
+        for label, tip, slot in [
+            ("UNDO", "Ctrl+Z", self.canvas.undo),
+            ("REDO", "Ctrl+Shift+Z", self.canvas.redo),
+            ("FIT", "Zoom to fit (F)", self.canvas.fit),
+            ("EXPORT", "Export as PNG (Ctrl+E)", self.export_png),
+            ("CLEAR", "Delete everything on the board", self.clear_board),
+        ]:
+            b = QPushButton(label, bar)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setToolTip(tip)
+            b.clicked.connect(slot)
+            bar.addWidget(b)
+        self.tool_buttons["pen"].setChecked(True)
+        self._refresh_swatches()
+
+    def _sync_tool_buttons(self):
+        for k, b in self.tool_buttons.items():
+            b.setChecked(k == self.canvas.tool)
+        self.refresh_status()
+
+    def zoom_step(self, factor):
+        c = self.canvas
+        center_widget = QPointF(c.width() / 2, c.height() / 2)
+        before = c.to_scene(center_widget)
+        c.zoom = max(0.05, min(8.0, c.zoom * factor))
+        c.offset = before - center_widget / c.zoom
+        c.update()
+        self.schedule_save()
+        self.refresh_status()
+
+    def pick_tool(self, tool):
+        self.canvas.set_tool(tool)
+        for k, b in self.tool_buttons.items():
+            b.setChecked(k == tool)
+        self.refresh_status()
+
+    def pick_color(self, hexcol):
+        self.canvas.color = hexcol
+        self._refresh_swatches()
+        self.schedule_save()
+
+    def pick_color_custom(self):
+        col = QColorDialog.getColor(QColor(self.canvas.color), self, "Pick a colour")
+        self.canvas.setFocus()
+        if col.isValid():
+            self.pick_color(col.name())
+
+    def _refresh_swatches(self):
+        for hexcol, b in self.swatches:
+            active = hexcol.lower() == self.canvas.color.lower()
+            border = "#22d3ee" if active else "transparent"
+            b.setStyleSheet(f"background:{hexcol};border-radius:9px;border:2px solid {border};")
+
+    def _on_width(self, value):
+        self.canvas.stroke_width = int(value)
+        self.width_label.setText(str(value))
+        self.schedule_save()
+
+    def clear_board(self):
+        from PyQt6.QtWidgets import QMessageBox
+        if not self.canvas.items:
+            return
+        if QMessageBox.question(self, "Clear board?", "Delete everything on the board?\n(undoable with Ctrl+Z)") == QMessageBox.StandardButton.Yes:
+            self.canvas.clear_all()
+            self.refresh_status()
+
+    def export_png(self):
+        if not self.canvas.items:
+            return
+        bb = QRectF()
+        for it in self.canvas.items:
+            bb |= item_bbox(it)
+        if bb.isEmpty():
+            return
+        bb = bb.adjusted(-20, -20, 20, 20)
+        path, _ = QFileDialog.getSaveFileName(self, "Export PNG", str(Path.home() / "whiteboard.png"), "PNG images (*.png)")
+        self.canvas.setFocus()
+        if not path:
+            return
+        from PyQt6.QtGui import QImage
+        scale = min(3.0, 4000 / max(bb.width(), 1), 4000 / max(bb.height(), 1))
+        img = QImage(max(1, int(bb.width() * scale)), max(1, int(bb.height() * scale)), QImage.Format.Format_ARGB32)
+        img.fill(BG)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.canvas.render_export(p, bb, scale)
+        p.end()
+        img.save(path, "PNG")
+
+    # ---------- persistence ----------
+    def schedule_save(self):
+        self.status.setText("saving…")
+        self.refresh_status()
+        self._save_timer.start()
+
+    def save_now(self):
+        self._save_timer.stop()
+        c = self.canvas
+        data = {
+            "version": FORMAT_VERSION,
+            "items": c.items,
+            "view": {"zoom": c.zoom, "offset": [c.offset.x(), c.offset.y()]},
+            "settings": {"color": c.color, "width": c.stroke_width},
+            "geometry": self.saveGeometry().toHex().data().decode(),
+        }
+        try:
+            self.store.save(data)
+            self.status.setText("saved ✓")
+        except OSError as e:
+            self.status.setText(f"save failed: {e}")
+        self.refresh_status()
+
+    def refresh_status(self, first=False):
+        hints = {
+            "select": "Select: drag to move · double-click text to edit · Del deletes · middle-drag / Space+drag pans · wheel zooms",
+            "pen": "Pen: draw · wheel zooms · middle-drag pans",
+            "eraser": "Eraser: drag over anything to delete it",
+            "text": "Text: click to place · Enter = new line · Esc cancels",
+            "line": "Line: drag · Shift snaps to 45°",
+            "rect": "Rect: drag · Shift = square",
+            "ellipse": "Ellipse: drag · Shift = circle",
+        }
+        n = len(self.canvas.items)
+        self.statusBar().showMessage(f"{hints.get(self.canvas.tool, '')}    ·    {n} item{'s' if n != 1 else ''}    ·    {int(self.canvas.zoom * 100)}%")
+        if first and n == 0:
+            self.statusBar().showMessage("Empty board — pick Pen or Text and start. Everything auto-saves; there is only this one board.")
+
+    def closeEvent(self, event):
+        f = getattr(self.canvas, "_finish_text", None)
+        if f:
+            try:
+                f(True)
+            except Exception:
+                pass
+        self.save_now()
+        super().closeEvent(event)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="whiteboard", description="One persistent brainstorming whiteboard. Just run it.")
+    ap.add_argument("--reset", action="store_true", help="erase the saved board and start empty")
+    ap.add_argument("--data", metavar="PATH", help="use PATH as the board file (testing)")
+    args = ap.parse_args(argv)
+    if args.data:
+        os.environ["WHITEBOARD_DATA"] = args.data
+    path = data_path()
+    if args.reset:
+        for p in (path, path.with_suffix(".tmp")):
+            try:
+                p.unlink()
+            except FileNotFoundError:
+                pass
+        print(f"erased {path}")
+        return 0
+    app = QApplication([])  # argparse already consumed our flags; keep them from Qt
+    app.setApplicationName(APP_NAME)
+    window = MainWindow(Store(path))
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
