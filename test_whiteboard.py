@@ -107,6 +107,74 @@ win3 = wb.MainWindow(wb.Store(tmp)); app.processEvents()
 assert win3.canvas.items[0]["color"] == "#e5e7eb" and win3.canvas.color == "#e5e7eb", win3.canvas.items
 win3.close()
 
+# --- images: QImage -> item -> save/load round-trip ---
+from PyQt6.QtGui import QImage, QColor as _QC
+_qimg = QImage(40, 30, QImage.Format.Format_ARGB32); _qimg.fill(_QC("#22d3ee"))
+win.canvas.set_tool("select")
+assert win.canvas.add_image(_qimg)
+img_item = win.canvas.items[-1]
+assert img_item["type"] == "image" and img_item["size"] == [40, 30] and img_item["data"]
+assert wb.decoded_image(img_item["data"]).size() == _qimg.size()
+win.save_now()
+assert [i.get("type") for i in wb.Store(tmp).load()["items"]] == \
+       [i.get("type") for i in win.canvas.items]
+# eyedropper reads the image pixel
+win.canvas.pick_color_at(wb.QPointF(img_item["pos"][0] + 5, img_item["pos"][1] + 5))
+assert win.canvas.color.lower() == "#22d3ee", win.canvas.color
+win.canvas.undo(); assert all(i["type"] != "image" for i in win.canvas.items)
+
+# --- clipboard paste (browser-copy path) ---
+from PyQt6.QtGui import QGuiApplication
+QGuiApplication.clipboard().setImage(_qimg)
+n_img = sum(1 for i in win.canvas.items if i["type"] == "image")
+win.paste_from_clipboard(); app.processEvents()
+assert sum(1 for i in win.canvas.items if i["type"] == "image") == n_img + 1
+
+# --- URL fetch lands on the board (file:// stands in for https in tests) ---
+import time as _time
+_png_path = Path(tempfile.mkdtemp()) / "pic.png"
+_qimg.save(str(_png_path), "PNG")
+n_img = sum(1 for i in win.canvas.items if i["type"] == "image")
+win.fetch_image_url(_png_path.as_uri())
+_deadline = _time.time() + 5
+while _time.time() < _deadline and sum(1 for i in win.canvas.items if i["type"] == "image") == n_img:
+    app.processEvents(); _time.sleep(0.02)
+assert sum(1 for i in win.canvas.items if i["type"] == "image") == n_img + 1
+
+# --- Paint: bucket fill (shape + board bg, both undoable) ---
+rects = [i for i in win.canvas.items if i["type"] == "rect"]
+win.canvas.color = "#fbbf24"; win.canvas.set_tool("fill")
+win.canvas.bucket_at(wb.QPointF(350, 340))  # rect at 300,300..400,380 from earlier
+assert rects[0].get("fill") == "#fbbf24"
+win.canvas.undo(); assert [i for i in win.canvas.items if i["type"] == "rect"][0].get("fill") is None
+bg0 = win.canvas.bg
+win.canvas.bucket_at(wb.QPointF(700, 500))
+assert win.canvas.bg == "#fbbf24"
+win.canvas.undo(); assert win.canvas.bg == bg0
+
+# --- Paint: spray is one undoable item; zoom tool zooms at the click ---
+win.canvas.set_tool("spray")
+win.canvas.mousePressEvent(mouse("press", 600, 200))
+win.canvas.mouseMoveEvent(mouse("move", 640, 220, buttons=Qt.MouseButton.LeftButton))
+win.canvas.mouseReleaseEvent(mouse("release", 640, 220))
+sprays = [i for i in win.canvas.items if i["type"] == "spray"]
+assert len(sprays) == 1 and len(sprays[0]["points"]) > 10
+win.canvas.undo(); assert all(i["type"] != "spray" for i in win.canvas.items)
+z0 = win.canvas.zoom
+win.canvas.set_tool("zoom"); win.canvas._drag_pts = []
+ev = QMouseEvent(QMouseEvent.Type.MouseButtonPress, wb.QPointF(200, 200),
+                 Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
+win.canvas.mousePressEvent(ev)
+assert win.canvas.zoom > z0, (z0, win.canvas.zoom)
+
+# --- internal copy/paste duplicates with an offset ---
+win.canvas.set_tool("select")
+win.canvas.selected = 0
+win.canvas.copy_selected()
+n0 = len(win.canvas.items)
+assert win.canvas.paste_buffer() and len(win.canvas.items) == n0 + 1
+win.canvas.undo()
+
 # corrupt file recovers instead of crashing
 tmp.write_text("{ not json")
 bad = wb.Store(tmp).load()

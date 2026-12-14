@@ -42,6 +42,29 @@ whiteboard --data PATH     # use PATH as the board file (tests/dev)
 | Eraser | E | drag over items to delete (size follows SIZE slider) |
 | Text | T | click to place/edit inline |
 | Line / Rect / Ellipse | L / R / O | Shift = snap 45° / square / circle |
+| Fill (bucket) | B | inside a Rect/Ellipse fills it; on empty canvas sets board bg |
+| Spray | S | drag for scattered dots (one undoable item per drag) |
+| Pick (eyedropper) | I | click anything to steal its colour — Alt+click works in any tool |
+| Zoom (magnifier) | Z | click zooms in at cursor, right-click zooms out |
+
+## Images
+
+- **Ctrl+V** pastes a clipboard image (copy one in the browser first), or a copied
+  http(s) image URL (downloaded in a background thread), or duplicates a Ctrl+C'd item.
+- **Drag & drop** image files or web images straight onto the canvas.
+- **IMAGE** toolbar button opens a local image file.
+- Stored *inside* the item as downscaled (≤1600px) base64 PNG — still one board file,
+  no sidecar images. Display size clamped on insert; move/select/erase/undo/export all work.
+- Decoding is cached (`decoded_image`) — never decode per paint. Downloads happen on a
+  `QThreadPool` worker (`_ImageFetch`); decoding/adding happens on the GUI thread via signal.
+- Ctrl+C on an image item also puts it on the system clipboard for other apps.
+
+## Board background & fills
+
+- `canvas.bg` (hex) is the board background: bucket on empty canvas sets it. It is part of
+  undo snapshots and saved in `settings.bg`; PNG export uses it. Paint fills itself with it.
+- Rect/Ellipse items may carry `"fill"`. The glow underlay is drawn unfilled, the core pass
+  filled — see `draw_item`/`_draw_geometry(filled=...)`.
 
 Pan: middle/right-drag or Space+drag · Zoom: wheel at cursor, Ctrl +/-/0 ·
 Undo/redo Ctrl+Z / Ctrl+Shift+Z · Fit F · Export PNG Ctrl+E · Save Ctrl+S (autosave anyway)

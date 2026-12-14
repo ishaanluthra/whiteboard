@@ -4,11 +4,17 @@ Personal persistent brainstorming whiteboard: one board, auto-saved, opens in a
 window, run via the `whiteboard` command (`~/.local/bin/whiteboard` → `whiteboard.py`).
 Dark Tony-Stark HUD theme. Python + PyQt6, single file, no build step.
 
-## Status: done (v1)
+## Status: done (v1.1 — images + Paint tools)
 
 - [x] Infinite canvas, dot grid, pan (middle/right/Space-drag), wheel-zoom at cursor
 - [x] Tools: Select (move, double-click text edit, Del), Pen, Eraser, Text (inline editor),
       Line, Rect, Ellipse (Shift constraints)
+- [x] MS Paint tools: Fill bucket (shapes + board background), Spray can, eyedropper (I / Alt+click),
+      magnifier zoom (Z, right-click zooms out)
+- [x] Images: Ctrl+V pastes clipboard images (copied from the browser) or image URLs (background
+      download), drag & drop files/web images, IMAGE button for local files. Stored as base64 PNG
+      inside the board item (≤1600px), cached decoding, fully persistent/undoable/exportable.
+      Ctrl+C/V also duplicates non-image items; Ctrl+C on an image fills the system clipboard.
 - [x] Colors (8 neon swatches + custom picker), SIZE slider (stroke width; text size grows with it)
 - [x] Undo/redo (100-deep snapshots), Clear (confirm, undoable), Fit (F), Export PNG (Ctrl+E)
 - [x] Persistence: single board file `~/.local/share/whiteboard/board.json`, atomic autosave
@@ -36,7 +42,11 @@ Dark Tony-Stark HUD theme. Python + PyQt6, single file, no build step.
 - `QT_QPA_PLATFORM=offscreen python3 test_whiteboard.py` — passes (mouse-event level tests,
   persistence round-trip, sanitizing, migration, corrupt recovery).
 - Real launch on DISPLAY stayed alive 3 s under timeout (exit 124), no traceback.
-- Offscreen screenshot eyeballed: HUD theme, glow strokes, 2-line text, selection box, toolbar fits.
+- Offscreen screenshot eyeballed: HUD theme, glow strokes, 2-line text, selection box.
+- v1.1: tests extended (clipboard paste, URL fetch via file://, bucket fill + bg undo, spray,
+  magnifier, image pixel eyedropper, copy-buffer duplicate) — all pass. Real HTTPS fetch verified
+  against a live PNG URL. Screenshot re-checked with filled shapes, spray, and a pasted image.
+  Note: toolbar (now 15 controls) overflows into `»` below ~1150px window width; default 1240 fits.
 
 ## Deliberate non-features (keep it minimal)
 

@@ -8,16 +8,23 @@ Data: $XDG_DATA_HOME/whiteboard/board.json  (default ~/.local/share/whiteboard/b
 Override for testing: WHITEBOARD_DATA=/path/to/board.json
 """
 import argparse
+import base64
 import copy
 import json
 import math
 import os
+import random
 import sys
 from pathlib import Path
+from urllib.request import Request, urlopen
 
-from PyQt6.QtCore import QPointF, QSizeF, Qt, QRectF, pyqtSignal
+from PyQt6.QtCore import (
+    QBuffer, QByteArray, QIODevice, QObject, QPointF, QSizeF, Qt,
+    QRectF, QRunnable, QThreadPool, pyqtSignal,
+)
 from PyQt6.QtGui import (
-    QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen,
+    QColor, QFont, QFontMetrics, QGuiApplication, QImage, QPainter,
+    QPainterPath, QPen,
 )
 from PyQt6.QtWidgets import (
     QApplication, QColorDialog, QFileDialog, QLabel, QMainWindow,
@@ -39,7 +46,78 @@ TOOLS = [
     ("line", "Line", "L", Qt.CursorShape.CrossCursor),
     ("rect", "Rect", "R", Qt.CursorShape.CrossCursor),
     ("ellipse", "Ellipse", "O", Qt.CursorShape.CrossCursor),
+    ("fill", "Fill", "B", Qt.CursorShape.CrossCursor),
+    ("spray", "Spray", "S", Qt.CursorShape.CrossCursor),
+    ("picker", "Pick", "I", Qt.CursorShape.CrossCursor),
+    ("zoom", "Zoom", "Z", Qt.CursorShape.CrossCursor),
 ]
+
+
+_IMAGE_CACHE: dict = {}
+
+
+def decoded_image(data_b64: str) -> QImage:
+    """Decode (once, cached) a stored base64 image. Painting must never re-decode per frame."""
+    key = (len(data_b64), hash(data_b64))
+    img = _IMAGE_CACHE.get(key)
+    if img is None:
+        if len(_IMAGE_CACHE) > 24:
+            _IMAGE_CACHE.clear()
+        img = QImage.fromData(base64.b64decode(data_b64))
+        _IMAGE_CACHE[key] = img
+    return img
+
+
+def image_to_b64(img: QImage, max_dim: int = 1600) -> str:
+    """Downscale huge pastes for storage, encode PNG, return base64."""
+    if max(img.width(), img.height()) > max_dim:
+        img = img.scaledToWidth(max_dim, Qt.TransformationMode.SmoothTransformation) \
+            if img.width() >= img.height() else \
+            img.scaledToHeight(max_dim, Qt.TransformationMode.SmoothTransformation)
+    buf = QBuffer(); buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    img.save(buf, "PNG"); buf.close()
+    return base64.b64encode(bytes(buf.data())).decode()
+
+
+def fetch_image_bytes(url: str, limit: int = 25 * 1024 * 1024) -> bytes:
+    if not url.startswith(("http://", "https://", "file://")):
+        raise ValueError("only http(s) image URLs")
+    req = Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) whiteboard/1.0"})
+    with urlopen(req, timeout=15) as r:
+        data = r.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("image too large (>25 MB)")
+    return data
+
+
+class _FetchSignals(QObject):
+    done = pyqtSignal(bytes, str)
+    failed = pyqtSignal(str)
+
+
+class _ImageFetch(QRunnable):
+    """Download on a pool thread; bytes return via signal and are decoded/added
+    on the GUI thread — nothing GUI is ever touched off-thread."""
+
+    def __init__(self, url: str, signals: _FetchSignals):
+        super().__init__()
+        self.url, self.signals = url, signals
+
+    def run(self):
+        try:
+            self.signals.done.emit(fetch_image_bytes(self.url), self.url)
+        except Exception as e:  # surfaced in the status bar, never fatal
+            self.signals.failed.emit(f"{self.url}: {e}")
+
+
+def _mime_image(mime) -> QImage:
+    """Best-effort QImage from mime data (browser drags usually carry URLs,
+    handled in dropEvent; this covers in-app image drags)."""
+    if mime.hasImage():
+        data = mime.data("application/x-qt-image")
+        if data:
+            return QImage.fromData(bytes(data))
+    return QImage()
 
 
 def dist_point_segment(p: QPointF, a: QPointF, b: QPointF) -> float:
@@ -67,6 +145,14 @@ def item_bbox(item: dict) -> QRectF:
         x, y, w, h = item["rect"]
         pad = item.get("width", 3) / 2 + 2
         return QRectF(x, y, w, h).adjusted(-pad, -pad, pad, pad)
+    if t == "image":
+        x, y = item["pos"]; w, h = item["size"]
+        return QRectF(x, y, w, h)
+    if t == "spray":
+        pts = [QPointF(*pt) for pt in item["points"]]
+        xs = [p.x() for p in pts]; ys = [p.y() for p in pts]
+        rad = item.get("radius", 12)
+        return QRectF(min(xs) - rad, min(ys) - rad, (max(xs) - min(xs)) + 2 * rad, (max(ys) - min(ys)) + 2 * rad)
     if t == "text":
         font = QFont("Sans Serif", item.get("size", 20))
         fm = QFontMetrics(font)
@@ -89,6 +175,11 @@ def hit_test(item: dict, scene_p: QPointF, tol: float) -> bool:
         return any(dist_point_segment(scene_p, pts[i], pts[i + 1]) <= thresh for i in range(len(pts) - 1))
     if t == "line":
         return dist_point_segment(scene_p, QPointF(*item["p1"]), QPointF(*item["p2"])) <= max(tol, item.get("width", 3) / 2)
+    if t == "image":
+        return True  # already inside the tolerance-expanded bbox above
+    if t == "spray":
+        return any(math.hypot(scene_p.x() - pt[0], scene_p.y() - pt[1]) <= item.get("radius", 12) + tol
+                   for pt in item["points"])
     if t == "text":
         return bb.adjusted(-tol, -tol, tol, tol).contains(scene_p)
     if t == "rect":
@@ -118,6 +209,8 @@ class Canvas(QWidget):
     request_export = pyqtSignal()
     request_save = pyqtSignal()
     request_zoom = pyqtSignal(float)
+    request_paste = pyqtSignal()
+    color_picked = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -143,7 +236,11 @@ class Canvas(QWidget):
         self._text_editor: QPlainTextEdit | None = None
         self._editing_index: int | None = None
         self.past: list[list[dict]] = []
-        self.future: list[list[dict]] = []
+        self.future = []
+        self.bg = "#0a0e13"  # board background colour (bucket on empty canvas), persisted
+        self._copy_buffer: dict | None = None
+        self._spray_pts: list[list[float]] = []
+        self.setAcceptDrops(True)
 
     # ---------- coordinate helpers ----------
     def to_scene(self, widget_p: QPointF) -> QPointF:
@@ -156,8 +253,11 @@ class Canvas(QWidget):
         return QRectF(self.offset, QSizeF(self.width() / self.zoom, self.height() / self.zoom))
 
     # ---------- history ----------
+    def _snapshot(self):
+        return (copy.deepcopy(self.items), self.bg)
+
     def push_history(self):
-        self.past.append(copy.deepcopy(self.items))
+        self.past.append(self._snapshot())
         if len(self.past) > 100:
             self.past.pop(0)
         self.future.clear()
@@ -167,8 +267,8 @@ class Canvas(QWidget):
             return
         if not self.past:
             return
-        self.future.append(copy.deepcopy(self.items))
-        self.items = self.past.pop()
+        self.future.append(self._snapshot())
+        self.items, self.bg = self.past.pop()
         self.selected = None
         self.update(); self.changed.emit()
 
@@ -177,8 +277,8 @@ class Canvas(QWidget):
             return
         if not self.future:
             return
-        self.past.append(copy.deepcopy(self.items))
-        self.items = self.future.pop()
+        self.past.append(self._snapshot())
+        self.items, self.bg = self.future.pop()
         self.selected = None
         self.update(); self.changed.emit()
 
@@ -217,7 +317,7 @@ class Canvas(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), BG)
+        p.fillRect(self.rect(), QColor(self.bg))
         # dot grid (screen space, so dots stay round at any zoom)
         spacing = 25 * self.zoom
         if spacing >= 6:
@@ -259,18 +359,30 @@ class Canvas(QWidget):
             gpen = QPen(glow); gpen.setWidthF(item.get("width", 3) * 2.6)
             gpen.setCapStyle(Qt.PenCapStyle.RoundCap); gpen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             p.setPen(gpen); p.setBrush(Qt.BrushStyle.NoBrush)
-            Canvas._draw_geometry(p, item)
+            Canvas._draw_geometry(p, item, filled=False)
         pen = QPen(QColor(item.get("color", DEFAULT_INK)))
         pen.setWidthF(item.get("width", 3))
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         p.setPen(pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        Canvas._draw_geometry(p, item) if t != "text" else Canvas._draw_text(p, item)
+        Canvas._draw_geometry(p, item, filled=True) if t != "text" else Canvas._draw_text(p, item)
 
     @staticmethod
-    def _draw_geometry(p: QPainter, item: dict):
+    def _draw_geometry(p: QPainter, item: dict, filled: bool = True):
         t = item["type"]
+        if t == "image":
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawImage(QRectF(item["pos"][0], item["pos"][1], item["size"][0], item["size"][1]),
+                        decoded_image(item["data"]))
+            return
+        if t == "spray":
+            r = max(0.6, item.get("width", 2) / 2)
+            p.setBrush(p.pen().color())
+            for pt in item["points"]:
+                p.drawEllipse(QRectF(pt[0] - r, pt[1] - r, 2 * r, 2 * r))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            return
         if t == "stroke":
             pts = [QPointF(*pt) for pt in item["points"]]
             if len(pts) == 1:
@@ -287,9 +399,13 @@ class Canvas(QWidget):
             p.drawLine(QPointF(*item["p1"]), QPointF(*item["p2"]))
         elif t == "rect":
             x, y, w, h = item["rect"]
+            if filled and item.get("fill"):
+                p.setBrush(QColor(item["fill"]))
             p.drawRect(QRectF(x, y, w, h))
         elif t == "ellipse":
             x, y, w, h = item["rect"]
+            if filled and item.get("fill"):
+                p.setBrush(QColor(item["fill"]))
             p.drawEllipse(QRectF(x, y, w, h))
         elif t == "text":
             Canvas._draw_text(p, item)
@@ -311,6 +427,132 @@ class Canvas(QWidget):
         for item in self.items:
             self.draw_item(image_painter, item)
         image_painter.restore()
+
+    # ---------- images (paste / drop / file / URL) ----------
+    def visible_center(self) -> QPointF:
+        return self.offset + QPointF(self.width() / (2 * self.zoom), self.height() / (2 * self.zoom))
+
+    def add_image(self, img: QImage, at: QPointF | None = None) -> bool:
+        """Add a QImage as a board item: stored base64-PNG in the item, no side files."""
+        if img.isNull():
+            return False
+        w, h = img.width(), img.height()
+        vw, vh = self.width() / self.zoom, self.height() / self.zoom
+        scale = min([1.0, 900 / max(w, h)] + ([vw * 0.7 / w, vh * 0.7 / h] if vw > 0 else []))
+        disp_w, disp_h = max(1, round(w * scale)), max(1, round(h * scale))
+        center = at if at is not None else self.visible_center()
+        pos = [center.x() - disp_w / 2, center.y() - disp_h / 2] if at is None else [at.x(), at.y()]
+        self.push_history()
+        self.items.append({"type": "image", "pos": pos, "size": [disp_w, disp_h],
+                           "data": image_to_b64(img)})
+        self.selected = len(self.items) - 1
+        self.selection_changed.emit(self.selected)
+        self.update(); self.changed.emit()
+        return True
+
+    def add_image_bytes(self, data: bytes, at: QPointF | None = None) -> bool:
+        return self.add_image(QImage.fromData(data), at)
+
+    def copy_selected(self):
+        if self.selected is None or not (0 <= self.selected < len(self.items)):
+            return
+        self._copy_buffer = copy.deepcopy(self.items[self.selected])
+        if self._copy_buffer["type"] == "image":
+            QGuiApplication.clipboard().setImage(decoded_image(self._copy_buffer["data"]))
+
+    def paste_buffer(self) -> bool:
+        """Duplicate the internally-copied item, offset so it doesn't hide the original."""
+        if self._copy_buffer is None:
+            return False
+        self.push_history()
+        self.items.append(copy.deepcopy(self._copy_buffer))
+        self.selected = len(self.items) - 1
+        self.move_item(self.selected, QPointF(24, 24))
+        self.selection_changed.emit(self.selected)
+        self.update(); self.changed.emit()
+        return True
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls() or event.mimeData().hasImage():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        mime = event.mimeData()
+        at = self.to_scene(event.position())
+        placed = False
+        offset = QPointF(0, 0)
+        for url in mime.urls():
+            place = at + offset; offset += QPointF(28, 28)
+            if url.isLocalFile():
+                try:
+                    placed = self.add_image_bytes(Path(url.toLocalFile()).read_bytes(), place) or placed
+                except OSError:
+                    pass
+            elif url.scheme() in ("http", "https") and hasattr(self.window(), "fetch_image_url"):
+                self.window().fetch_image_url(url.toString(), place)
+                placed = True
+        if not placed and mime.hasImage():
+            placed = self.add_image(_mime_image(mime), at)
+        if placed:
+            event.acceptProposedAction()
+
+    # ---------- Paint tools: bucket fill, eyedropper, spray, magnifier ----------
+    def zoom_at(self, widget_p: QPointF, factor: float):
+        before = self.to_scene(widget_p)
+        self.zoom = max(0.05, min(8.0, self.zoom * factor))
+        self.offset = before - widget_p / self.zoom
+        self.update(); self.changed.emit()
+
+    def bucket_at(self, sp: QPointF):
+        """MS Paint bucket: inside a rect/ellipse sets its fill; on empty canvas sets the board bg colour."""
+        idx = self.pick(sp)
+        if idx is not None and self.items[idx]["type"] in ("rect", "ellipse"):
+            if self.items[idx].get("fill") == self.color:
+                return
+            self.push_history()
+            self.items[idx]["fill"] = self.color
+            self.changed.emit(); self.update()
+        elif idx is None:
+            if self.bg.lower() == self.color.lower():
+                return
+            self.push_history()
+            self.bg = self.color
+            self.changed.emit(); self.update()
+        else:
+            bar = self.window().statusBar() if hasattr(self.window(), "statusBar") else None
+            if bar:
+                bar.showMessage("Fill works on Rect/Ellipse outlines — or on empty canvas for the board background")
+
+    def pick_color_at(self, sp: QPointF):
+        """Eyedropper: colour of the topmost item under the point (exact pixel for images), else the bg."""
+        hexcol = self.bg
+        for i in range(len(self.items) - 1, -1, -1):
+            item = self.items[i]
+            if not hit_test(item, sp, 8 / self.zoom):
+                continue
+            if item["type"] == "image":
+                img = decoded_image(item["data"])
+                if not img.isNull() and item["size"][0] > 0 and item["size"][1] > 0:
+                    px = min(img.width() - 1, max(0, int((sp.x() - item["pos"][0]) / item["size"][0] * img.width())))
+                    py = min(img.height() - 1, max(0, int((sp.y() - item["pos"][1]) / item["size"][1] * img.height())))
+                    hexcol = img.pixelColor(px, py).name()
+                else:
+                    hexcol = item.get("color", DEFAULT_INK)
+            else:
+                hexcol = item.get("color", DEFAULT_INK)
+            break
+        self.color = hexcol
+        self.color_picked.emit(hexcol)
+
+    def spray_at(self, sp: QPointF):
+        radius = 6 + self.stroke_width * 2.5
+        for _ in range(28):
+            ang = random.uniform(0, 2 * math.pi)
+            r = radius * math.sqrt(random.random())
+            self._spray_pts.append([sp.x() + r * math.cos(ang), sp.y() + r * math.sin(ang)])
+        self._preview = {"type": "spray", "points": list(self._spray_pts), "radius": radius,
+                         "color": self.color, "width": max(1, self.stroke_width // 2)}
+        self.update()
 
     # ---------- text editing (inline) ----------
     def start_text_edit(self, scene_pos: QPointF, existing_index: int | None = None):
@@ -411,7 +653,15 @@ class Canvas(QWidget):
         self.setFocus()
         wp = event.position()
         sp = self.to_scene(wp)
-        # pan: middle button, or space held, or right button in select/pen? (keep right for pan too)
+        # magnifier: left zooms in at the cursor, right zooms out (Paint-style)
+        if self.tool == "zoom" and event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+            self.zoom_at(wp, 1.4 if event.button() == Qt.MouseButton.LeftButton else 1 / 1.4)
+            return
+        # eyedropper from any tool: Alt+click picks the colour under the cursor
+        if event.button() == Qt.MouseButton.LeftButton and event.modifiers() & Qt.KeyboardModifier.AltModifier:
+            self.pick_color_at(sp)
+            return
+        # pan: middle button, or space held, or right button
         if event.button() == Qt.MouseButton.MiddleButton or self._space_down or event.button() == Qt.MouseButton.RightButton:
             self._panning = wp
             self._panning_offset = QPointF(self.offset)
@@ -424,6 +674,13 @@ class Canvas(QWidget):
         elif self.tool == "eraser":
             self._erase_snapshot_taken = False
             self.erase_at(sp)
+        elif self.tool == "fill":
+            self.bucket_at(sp)
+        elif self.tool == "picker":
+            self.pick_color_at(sp)
+        elif self.tool == "spray":
+            self._spray_pts = []
+            self.spray_at(sp)
         elif self.tool == "text":
             self.start_text_edit(sp)
         elif self.tool in ("line", "rect", "ellipse"):
@@ -453,6 +710,8 @@ class Canvas(QWidget):
                     self._preview = {"type": "stroke", "points": [[p.x(), p.y()] for p in self._drag_pts],
                                      "color": self.color, "width": self.stroke_width}
                     self.update()
+            elif self.tool == "spray" and self._spray_pts:
+                self.spray_at(sp)
             elif self.tool == "eraser":
                 self.erase_at(sp)
             elif self.tool in ("line", "rect", "ellipse") and self._shape_start is not None:
@@ -484,14 +743,14 @@ class Canvas(QWidget):
     def move_item(self, idx: int, delta: QPointF):
         item = self.items[idx]
         t = item["type"]
-        if t == "stroke":
+        if t in ("stroke", "spray"):
             item["points"] = [[p[0] + delta.x(), p[1] + delta.y()] for p in item["points"]]
         elif t == "line":
             item["p1"] = [item["p1"][0] + delta.x(), item["p1"][1] + delta.y()]
             item["p2"] = [item["p2"][0] + delta.x(), item["p2"][1] + delta.y()]
         elif t in ("rect", "ellipse"):
             item["rect"][0] += delta.x(); item["rect"][1] += delta.y()
-        elif t == "text":
+        elif t in ("text", "image"):
             item["pos"][0] += delta.x(); item["pos"][1] += delta.y()
 
     def erase_at(self, sp: QPointF):
@@ -526,6 +785,14 @@ class Canvas(QWidget):
             if pts:
                 self.push_history()
                 self.items.append({"type": "stroke", "points": pts, "color": self.color, "width": self.stroke_width})
+                self.changed.emit()
+            self.update()
+        elif self.tool == "spray" and self._spray_pts:
+            pts, self._spray_pts = self._spray_pts, []
+            item, self._preview = self._preview, None
+            if pts and item is not None:
+                self.push_history()
+                self.items.append(item)
                 self.changed.emit()
             self.update()
         elif self.tool == "eraser":
@@ -578,13 +845,7 @@ class Canvas(QWidget):
             steps = event.angleDelta().x() / 120.0
         if steps == 0:
             return
-        wp = event.position()
-        scene_before = self.to_scene(wp)
-        factor = 1.12 ** steps
-        self.zoom = max(0.05, min(8.0, self.zoom * factor))
-        self.offset = scene_before - wp / self.zoom
-        self.update()
-        self.changed.emit()  # debounced by caller via save timer
+        self.zoom_at(event.position(), 1.12 ** steps)  # changed.emit inside is debounced by the save timer
 
     def keyPressEvent(self, event):
         # Canvas-level keys only: when the inline text editor has focus, keystrokes
@@ -602,13 +863,18 @@ class Canvas(QWidget):
                 self.request_zoom.emit(1 / 1.15); return
             if key == Qt.Key.Key_0:
                 self.fit(); self.changed.emit(); return
+            if key == Qt.Key.Key_C:
+                self.copy_selected(); return
+            if key == Qt.Key.Key_V:
+                self.request_paste.emit(); return
             if key == Qt.Key.Key_E:
                 self.request_export.emit(); return
             if key == Qt.Key.Key_S:
                 self.request_save.emit(); return
             return
         letter_tools = {Qt.Key.Key_V: "select", Qt.Key.Key_P: "pen", Qt.Key.Key_E: "eraser",
-                        Qt.Key.Key_T: "text", Qt.Key.Key_L: "line", Qt.Key.Key_R: "rect", Qt.Key.Key_O: "ellipse"}
+                        Qt.Key.Key_T: "text", Qt.Key.Key_L: "line", Qt.Key.Key_R: "rect", Qt.Key.Key_O: "ellipse",
+                        Qt.Key.Key_B: "fill", Qt.Key.Key_S: "spray", Qt.Key.Key_I: "picker", Qt.Key.Key_Z: "zoom"}
         if key in letter_tools:
             self.set_tool(letter_tools[key])
             self.selection_changed.emit(self.selected)  # let toolbar sync via MainWindow poll below
@@ -661,6 +927,11 @@ def _valid_item(it) -> bool:
             return isinstance(it.get("points"), list) and len(it["points"]) > 0
         if t == "text":
             return isinstance(it.get("pos"), list) and isinstance(it.get("text"), str)
+        if t == "image":
+            return (isinstance(it.get("data"), str) and isinstance(it.get("pos"), list)
+                    and isinstance(it.get("size"), list) and len(it["size"]) == 2)
+        if t == "spray":
+            return isinstance(it.get("points"), list) and len(it["points"]) > 0
         if t in ("rect", "ellipse"):
             return isinstance(it.get("rect"), list) and len(it["rect"]) == 4
         if t == "line":
@@ -725,6 +996,8 @@ class MainWindow(QMainWindow):
         self.canvas.request_export.connect(self.export_png)
         self.canvas.request_save.connect(self.save_now)
         self.canvas.request_zoom.connect(self.zoom_step)
+        self.canvas.request_paste.connect(self.paste_from_clipboard)
+        self.canvas.color_picked.connect(lambda _h: (self._refresh_swatches(), self.schedule_save()))
         self.status = QLabel("saved")
         self.statusBar().setStyleSheet("QStatusBar{background:#0d131b;color:#7dd3fc;border-top:1px solid #164e63;font-size:11px} QLabel{color:#7dd3fc}")
         self.statusBar().addPermanentWidget(self.status)
@@ -755,6 +1028,8 @@ class MainWindow(QMainWindow):
         if settings.get("color"):
             self.canvas.color = str(settings.get("color", DEFAULT_INK))
             self._refresh_swatches()
+        if isinstance(settings.get("bg"), str) and settings["bg"]:
+            self.canvas.bg = settings["bg"]
         if settings.get("width"):
             try:
                 self.canvas.stroke_width = int(settings["width"])
@@ -824,6 +1099,7 @@ class MainWindow(QMainWindow):
             ("UNDO", "Ctrl+Z", self.canvas.undo),
             ("REDO", "Ctrl+Shift+Z", self.canvas.redo),
             ("FIT", "Zoom to fit (F)", self.canvas.fit),
+            ("IMAGE", "Open an image file… (or Ctrl+V / drag & drop)", self.open_image_file),
             ("EXPORT", "Export as PNG (Ctrl+E)", self.export_png),
             ("CLEAR", "Delete everything on the board", self.clear_board),
         ]:
@@ -902,12 +1178,57 @@ class MainWindow(QMainWindow):
         from PyQt6.QtGui import QImage
         scale = min(3.0, 4000 / max(bb.width(), 1), 4000 / max(bb.height(), 1))
         img = QImage(max(1, int(bb.width() * scale)), max(1, int(bb.height() * scale)), QImage.Format.Format_ARGB32)
-        img.fill(BG)
+        img.fill(QColor(self.canvas.bg))
         p = QPainter(img)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.canvas.render_export(p, bb, scale)
         p.end()
         img.save(path, "PNG")
+
+    # ---------- images: clipboard paste, URL fetch, file open ----------
+    def paste_from_clipboard(self):
+        """Priority: clipboard image (e.g. copied in the browser) → copied image URL
+        → internal copy buffer. Ctrl+V while the text editor is focused never gets here."""
+        clip = QGuiApplication.clipboard()
+        mime = clip.mimeData()
+        if mime.hasImage():
+            if self.canvas.add_image(clip.image()):
+                self.statusBar().showMessage("Image pasted from clipboard")
+            return
+        text = clip.text().strip() if mime.hasText() else ""
+        if text.startswith(("http://", "https://")) and " " not in text and "\n" not in text:
+            self.fetch_image_url(text)
+            return
+        if self.canvas.paste_buffer():
+            self.statusBar().showMessage("Pasted copy")
+
+    def fetch_image_url(self, url: str, at=None):
+        self.statusBar().showMessage(f"Fetching image… {url}")
+        signals = _FetchSignals()
+        signals.done.connect(lambda data, _u: self._on_fetched_image(data, at))
+        signals.failed.connect(lambda err: self.statusBar().showMessage(f"Image fetch failed: {err}"))
+        QThreadPool.globalInstance().start(_ImageFetch(url, signals))
+
+    def _on_fetched_image(self, data: bytes, at=None):
+        if self.canvas.add_image_bytes(data, at):
+            self.statusBar().showMessage("Image added")
+        else:
+            self.statusBar().showMessage("That URL did not return an image")
+
+    def open_image_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open image", str(Path.home()),
+            "Images (*.png *.jpg *.jpeg *.gif *.bmp *.webp);;All files (*)")
+        self.canvas.setFocus()
+        if not path:
+            return
+        try:
+            ok = self.canvas.add_image_bytes(Path(path).read_bytes())
+        except OSError as e:
+            self.statusBar().showMessage(f"Could not open image: {e}")
+            return
+        if not ok:
+            self.statusBar().showMessage("That file is not a readable image")
 
     # ---------- persistence ----------
     def schedule_save(self):
@@ -922,7 +1243,7 @@ class MainWindow(QMainWindow):
             "version": FORMAT_VERSION,
             "items": c.items,
             "view": {"zoom": c.zoom, "offset": [c.offset.x(), c.offset.y()]},
-            "settings": {"color": c.color, "width": c.stroke_width},
+            "settings": {"color": c.color, "width": c.stroke_width, "bg": c.bg},
             "geometry": self.saveGeometry().toHex().data().decode(),
         }
         try:
@@ -941,6 +1262,10 @@ class MainWindow(QMainWindow):
             "line": "Line: drag · Shift snaps to 45°",
             "rect": "Rect: drag · Shift = square",
             "ellipse": "Ellipse: drag · Shift = circle",
+            "fill": "Fill: click inside a Rect/Ellipse to fill it · click empty canvas to set the board background",
+            "spray": "Spray: hold and drag for confetti · SIZE widens the can",
+            "picker": "Pick: click anything to steal its colour · Alt+click works from any tool",
+            "zoom": "Zoom: click to zoom in · right-click to zoom out",
         }
         n = len(self.canvas.items)
         self.statusBar().showMessage(f"{hints.get(self.canvas.tool, '')}    ·    {n} item{'s' if n != 1 else ''}    ·    {int(self.canvas.zoom * 100)}%")
