@@ -4,7 +4,7 @@ Personal persistent brainstorming whiteboard: one board, auto-saved, opens in a
 window, run via the `whiteboard` command (`~/.local/bin/whiteboard` → `whiteboard.py`).
 Monochrome graphite HUD theme (gray, no blue). Python + PyQt6, single file, no build step.
 
-## Status: done (v1.2 — grayscale theme)
+## Status: done (v1.3 — text boxes rebuilt + full audit)
 
 - [x] Infinite canvas, dot grid, pan (middle/right/Space-drag), wheel-zoom at cursor
 - [x] Tools: Select (move, double-click text edit, Del), Pen, Eraser, Text (inline editor),
@@ -47,6 +47,38 @@ Monochrome graphite HUD theme (gray, no blue). Python + PyQt6, single file, no b
   magnifier, image pixel eyedropper, copy-buffer duplicate) — all pass. Real HTTPS fetch verified
   against a live PNG URL. Screenshot re-checked with filled shapes, spray, and a pasted image.
   Note: toolbar (now 15 controls) overflows into `»` below ~1150px window width; default 1240 fits.
+
+## v1.3 audit round (text boxes + full feature sweep)
+
+Text boxes rebuilt: auto-grow to content (no more fixed 220×60 clipping), anchored
+through pan/zoom/resize, Ctrl+Enter done / Esc cancel / click-away commit,
+Ctrl+±/Ctrl+wheel resizes text mid-edit, cursor-at-end when editing existing text.
+
+Bugs found by the sweep and fixed:
+1. Switching tools mid-drag (pen/shape/spray/select-move) left stale drag state that
+   wedged undo permanently → `set_tool` now cancels in-progress drags; undo/redo also
+   guard shape drags (`_shape_start` was missing from the guard).
+2. A plain Select click (no move) cleared the redo stack → removed.
+3. Saved zoom was unclamped — a hand-edited `0` would divide-by-zero → clamped to 0.05–8.
+4. `_valid_item` shape-checked but not value-checked: string `size`/`width` in a mangled
+   file could crash paint → numeric checks per type now.
+5. Saved `settings.color`/`bg` were trusted blindly → must be valid `QColor` strings now.
+6. URL-fetch signal objects weren't retained — queued delivery could race GC → retained
+   in `MainWindow._pending_fetches` until delivered.
+7. Export PNG failures were silent → now reported in the status bar.
+8. Canvas didn't reliably have keyboard focus at launch (shortcuts dead until first click)
+   → focused on show; Clear dialog returns focus too.
+9. Editor's `QTextDocument.size()` reported 3px height for 3 lines offscreen → height is
+   computed from font metrics + wrapped-line estimates instead.
+10. Editor Ctrl+wheel step math counted horizontal-only wheels backwards → fixed.
+
+Known limitation (accepted): opening `whiteboard` twice shares one board file — last
+save wins. Single-instance guard deliberately skipped for a personal tool.
+
+Verification: test suite extended (auto-grow, Ctrl+Enter, Esc-restore, size adjust,
+zoom-synced editor, mid-drag tool switch, redo preservation, zoom clamp, numeric
+sanitize) — all pass. Screenshot of the auto-grown editor eyeballed. Real app loop
+exit code 0.
 
 ## Deliberate non-features (keep it minimal)
 

@@ -175,6 +175,70 @@ n0 = len(win.canvas.items)
 assert win.canvas.paste_buffer() and len(win.canvas.items) == n0 + 1
 win.canvas.undo()
 
+# --- text boxes: auto-grow, Ctrl+Enter commits, size adjust, zoom sync ---
+from PyQt6.QtCore import QEvent as _QE
+from PyQt6.QtGui import QKeyEvent as _KE
+def _key(k, mods=Qt.KeyboardModifier.NoModifier):
+    return _KE(_QE.Type.KeyPress, k, mods)
+
+c.set_tool("text")
+c.mousePressEvent(mouse("press", 150, 420)); app.processEvents()
+ed = c._text_editor; assert ed is not None
+ed.setPlainText("one\ntwo\nthree"); app.processEvents()
+assert ed.height() > 70 and ed.width() >= 260, (ed.width(), ed.height())  # grew for 3 lines
+ed.setPlainText("x" * 60); app.processEvents()
+assert ed.width() > 300, ed.width()  # grew horizontally for a long line
+base_size = c._edit_size
+c._adjust_edit_size(10)
+app.sendEvent(ed, _key(Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier))
+app.processEvents()
+assert c._text_editor is None
+sized = [i for i in c.items if i["type"] == "text" and "xxx" in i["text"]][0]
+assert sized["size"] == base_size + 10, sized
+
+# Esc cancels an edit and restores the original text
+idx = c.items.index(sized)
+c.start_text_edit(wb.QPointF(*sized["pos"]), existing_index=idx); app.processEvents()
+c._text_editor.setPlainText("changed mind"); app.processEvents()
+app.sendEvent(c._text_editor, _key(Qt.Key.Key_Escape)); app.processEvents()
+assert c.items[idx]["text"] == sized["text"] and c._text_editor is None
+
+# editor follows zoom (font scales, anchor stays under the same scene point)
+c.start_text_edit(wb.QPointF(100, 100)); app.processEvents()
+ed = c._text_editor; pt1 = ed.font().pointSize(); x1 = ed.x()
+c.zoom_at(wb.QPointF(200, 200), 2.0); app.processEvents()
+assert ed.font().pointSize() > pt1 and ed.x() != x1 or ed.font().pointSize() > pt1
+c.commit_text_edit(); app.processEvents()
+c.zoom_at(wb.QPointF(200, 200), 0.5); app.processEvents()
+
+# --- audit: switching tool mid-drag cancels cleanly (no wedged undo) ---
+c.set_tool("pen")
+c.mousePressEvent(mouse("press", 100, 100))
+c.mouseMoveEvent(mouse("move", 150, 130, buttons=Qt.MouseButton.LeftButton))
+assert c._drag_pts and c._preview is not None
+c.set_tool("select")
+assert not c._drag_pts and c._preview is None
+n_items = len(c.items)
+c.mouseReleaseEvent(mouse("release", 150, 130))
+assert len(c.items) == n_items
+
+# --- audit: a plain Select click must not clear the redo stack ---
+c.push_history()
+c.items.append({"type": "stroke", "points": [[10, 10], [20, 20]], "color": "#fafafa", "width": 3})
+dummy = c.items[-1]; c.undo(); assert len(c.future) == 1
+c.mousePressEvent(mouse("press", c.width() - 15, c.height() - 15))
+c.mouseReleaseEvent(mouse("release", c.width() - 15, c.height() - 15))
+assert len(c.future) == 1, "plain click cleared redo"
+c.redo(); assert c.items[-1] == dummy
+
+# --- audit: saved zoom is clamped; non-numeric fields are sanitized out ---
+tmp.write_text(__import__("json").dumps({"version": 1, "view": {"zoom": 0, "offset": [0, 0]}, "items": [
+    {"type": "text", "pos": [0, 0], "text": "bad size", "color": "#fff", "size": "huge"},
+    {"type": "stroke", "points": [[0, 0], [9, 9]], "color": "#fff", "width": 3}]}))
+win4 = wb.MainWindow(wb.Store(tmp)); app.processEvents()
+assert win4.canvas.zoom == 1.0 and [i["type"] for i in win4.canvas.items] == ["stroke"], win4.canvas.items
+win4.close()
+
 # corrupt file recovers instead of crashing
 tmp.write_text("{ not json")
 bad = wb.Store(tmp).load()

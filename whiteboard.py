@@ -24,7 +24,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QColor, QFont, QFontMetrics, QGuiApplication, QImage, QPainter,
-    QPainterPath, QPen,
+    QPainterPath, QPen, QTextCursor,
 )
 from PyQt6.QtWidgets import (
     QApplication, QColorDialog, QFileDialog, QLabel, QMainWindow,
@@ -239,6 +239,8 @@ class Canvas(QWidget):
         self.future = []
         self.bg = "#0c0c0e"  # board background colour (bucket on empty canvas), persisted
         self._copy_buffer: dict | None = None
+        self._edit_scene_pos: QPointF | None = None
+        self._edit_size: int = 16
         self._spray_pts: list[list[float]] = []
         self.setAcceptDrops(True)
 
@@ -263,7 +265,7 @@ class Canvas(QWidget):
         self.future.clear()
 
     def undo(self):
-        if self._drag_pts or self._moving is not None or self._preview is not None:
+        if self._drag_pts or self._moving is not None or self._preview is not None or self._shape_start is not None:
             return
         if not self.past:
             return
@@ -273,7 +275,7 @@ class Canvas(QWidget):
         self.update(); self.changed.emit()
 
     def redo(self):
-        if self._drag_pts or self._moving is not None or self._preview is not None:
+        if self._drag_pts or self._moving is not None or self._preview is not None or self._shape_start is not None:
             return
         if not self.future:
             return
@@ -283,6 +285,15 @@ class Canvas(QWidget):
         self.update(); self.changed.emit()
 
     def set_tool(self, tool: str):
+        if getattr(self, "_text_editor", None) is not None:
+            self.commit_text_edit()
+        # cancel half-finished drags so no stale preview/points can wedge undo
+        self._drag_pts = []
+        self._spray_pts = []
+        self._preview = None
+        self._shape_start = None
+        self._moving = None
+        self._move_original = None
         self.tool = tool
         cursor = next(c for k, _, _, c in TOOLS if k == tool)
         self.setCursor(cursor)
@@ -502,6 +513,7 @@ class Canvas(QWidget):
         self.zoom = max(0.05, min(8.0, self.zoom * factor))
         self.offset = before - widget_p / self.zoom
         self.update(); self.changed.emit()
+        self._sync_editor()
 
     def bucket_at(self, sp: QPointF):
         """MS Paint bucket: inside a rect/ellipse sets its fill; on empty canvas sets the board bg colour."""
@@ -555,6 +567,10 @@ class Canvas(QWidget):
         self.update()
 
     # ---------- text editing (inline) ----------
+    # Behaviour: the box auto-grows with the text (Paint-style), follows the
+    # scene anchoring while you pan/zoom mid-edit, Enter = new line,
+    # Ctrl+Enter = done, Esc = cancel, clicking away commits,
+    # Ctrl+++/Ctrl+-/Ctrl+wheel resizes the text while editing.
     def start_text_edit(self, scene_pos: QPointF, existing_index: int | None = None):
         if self._text_editor is not None:
             self.commit_text_edit()
@@ -562,45 +578,50 @@ class Canvas(QWidget):
         if existing_index is not None:
             existing = self.items[existing_index]
             scene_pos = QPointF(*existing["pos"])
-        # One persistent editor, hidden/shown per edit — never destroyed mid-loop.
         editor = getattr(self, "_editor", None)
         if editor is None:
             editor = _TextEditor(self)
-            editor.setPlaceholderText("type…  (Enter = new line, Esc cancels)")
+            editor.setPlaceholderText("type… · Ctrl+Enter done · Esc cancel · Ctrl+scroll = size")
             editor.setFrameShape(editor.Shape.NoFrame)
-            editor.setStyleSheet("background: rgba(18,18,20,235); color: #e5e7eb; border: 1px dashed #a1a1aa; selection-background-color: #3f3f46;")
+            editor.setStyleSheet("background: rgba(18,18,20,242); color: #e5e7eb; border: 1px dashed #a1a1aa; selection-background-color: #3f3f46;")
             editor.installEventFilter(self)
             editor.lost_focus.connect(self._on_editor_lost_focus)
+            editor.textChanged.connect(self._fit_editor)
             self._editor = editor
-        font = QFont("Sans Serif", max(8, int(round((existing or {}).get("size", 12 + self.stroke_width) * self.zoom))))
-        editor.setFont(font)
-        editor.setPlainText(str(existing.get("text", "")) if existing else "")
-        wp = self.to_widget(scene_pos)
-        editor.move(int(wp.x()), int(wp.y()))
-        need_w = int(item_bbox(existing).width() * self.zoom) + 24 if existing else 220
-        editor.resize(max(220, need_w), max(60, int(28 * self.zoom)))
+        # editor state first: font/fit derive from these
+        self._edit_scene_pos = QPointF(scene_pos)
+        self._edit_size = int(existing.get("size", 12 + self.stroke_width)) if existing else 12 + self.stroke_width
         orig_text = str(existing.get("text", "")) if existing else None
+        orig_size = self._edit_size
+        editor.setFont(self._editor_font())
+        editor.setPlainText(str(existing.get("text", "")) if existing else "")
         self._text_editor = editor
         self._editing_index = existing_index
-        editor.show(); editor.setFocus()
-        editor.selectAll()
+        editor.show()
+        self._fit_editor()  # may not have run during setPlainText (guard: no active editor yet)
+        editor.setFocus()
+        editor.moveCursor(QTextCursor.MoveOperation.End)
 
-        def finish(commit=True, _orig=orig_text, _idx=existing_index):
+        def finish(commit=True, _orig=orig_text, _idx=existing_index, _orig_size=orig_size):
             if self._text_editor is not editor:
                 return
             text = editor.toPlainText().rstrip()
+            size = self._edit_size
+            pos = self._edit_scene_pos
             self._text_editor = None
             self._editing_index = None
             self._finish_text = None
+            self._edit_scene_pos = None
             editor.hide()  # reused next edit; hide() focus-out is now a no-op (guard above)
             self.setFocus()
             if not commit:
                 return
             if _idx is not None:
                 if text.strip():
-                    if text != _orig:
+                    if text != _orig or size != _orig_size:
                         self.push_history()
                         self.items[_idx]["text"] = text  # keep the item's own colour
+                        self.items[_idx]["size"] = size
                         self.changed.emit()
                 else:
                     self.push_history()
@@ -610,8 +631,8 @@ class Canvas(QWidget):
             elif text.strip():
                 self.push_history()
                 self.items.append({
-                    "type": "text", "pos": [scene_pos.x(), scene_pos.y()],
-                    "text": text, "color": self.color, "size": 12 + self.stroke_width,
+                    "type": "text", "pos": [pos.x(), pos.y()],
+                    "text": text, "color": self.color, "size": size,
                 })
                 self.selected = len(self.items) - 1
                 self.selection_changed.emit(self.selected)
@@ -619,6 +640,50 @@ class Canvas(QWidget):
             self.update()
 
         self._finish_text = finish  # used by eventFilter / focus-out
+
+    def _editor_font(self) -> QFont:
+        return QFont("Sans Serif", max(8, int(round(self._edit_size * self.zoom))))
+
+    def _adjust_edit_size(self, delta: int):
+        if self._text_editor is None:
+            return
+        self._edit_size = max(8, min(96, self._edit_size + delta))
+        self._text_editor.setFont(self._editor_font())
+        self._fit_editor()
+
+    def _sync_editor(self):
+        """Re-anchor/re-size the open editor after pan/zoom/resize."""
+        if self._text_editor is None or self._edit_scene_pos is None:
+            return
+        self._text_editor.setFont(self._editor_font())
+        self._fit_editor()
+
+    def _fit_editor(self):
+        """Auto-grow the editor to fit its content, clamped inside the canvas."""
+        editor = self._text_editor
+        if editor is None or self._edit_scene_pos is None:
+            return
+        fm = QFontMetrics(editor.font())
+        lines = editor.toPlainText().split("\n") or [""]
+        longest = max((fm.horizontalAdvance(line) for line in lines), default=0)
+        max_w = max(260, int(self.width() * 0.85)) if self.width() > 0 else longest + 32
+        desired_w = min(max(260, longest + 32), max_w)
+        # wrap only when a single line outgrows the cap; otherwise box hugs the text
+        editor.setLineWrapMode(
+            QPlainTextEdit.LineWrapMode.WidgetWidth if longest + 32 > max_w
+            else QPlainTextEdit.LineWrapMode.NoWrap)
+        # height from font metrics (the editor document's own size() is unreliable)
+        avail_w = max(1, desired_w - 24)
+        total_lines = 0
+        for line in lines:
+            w = fm.horizontalAdvance(line)
+            total_lines += max(1, math.ceil(w / avail_w)) if longest + 32 > max_w else 1
+        desired_h = max(54, int(total_lines * fm.lineSpacing()) + 22)
+        wp = self.to_widget(self._edit_scene_pos)
+        x = min(max(int(wp.x()), 0), max(0, self.width() - desired_w))
+        y = min(max(int(wp.y()), 0), max(0, self.height() - desired_h))
+        editor.resize(desired_w, desired_h)
+        editor.move(x, y)
 
     def _on_editor_lost_focus(self):
         if self._text_editor is not None:
@@ -633,11 +698,26 @@ class Canvas(QWidget):
 
     def eventFilter(self, obj, event):
         from PyQt6.QtCore import QEvent
-        if obj is self._text_editor and event.type() == QEvent.Type.KeyPress:
-            if event.key() == Qt.Key.Key_Escape:
+        if obj is self._text_editor and self._text_editor is not None:
+            if event.type() == QEvent.Type.KeyPress:
                 f = getattr(self, "_finish_text", None)
-                if f:
-                    f(False)
+                if event.key() == Qt.Key.Key_Escape:
+                    if f:
+                        f(False)
+                    return True
+                mods = event.modifiers()
+                if mods & Qt.KeyboardModifier.ControlModifier:
+                    if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                        if f:
+                            f(True)
+                        return True
+                    if event.key() in (Qt.Key.Key_Equal, Qt.Key.Key_Plus):
+                        self._adjust_edit_size(2); return True
+                    if event.key() == Qt.Key.Key_Minus:
+                        self._adjust_edit_size(-2); return True
+            elif event.type() == QEvent.Type.Wheel and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                delta = event.angleDelta().y() or event.angleDelta().x()
+                self._adjust_edit_size((1 if delta > 0 else -1) * 2)
                 return True
         return super().eventFilter(obj, event)
 
@@ -702,6 +782,7 @@ class Canvas(QWidget):
         if self._panning is not None:
             self.offset = self._panning_offset - (wp - self._panning) / self.zoom
             self.update()
+            self._sync_editor()
             return
         if event.buttons() & Qt.MouseButton.LeftButton:
             if self.tool == "pen" and self._drag_pts:
@@ -824,8 +905,7 @@ class Canvas(QWidget):
                     self.push_history()
                     self.items = after
                     self.changed.emit()
-                else:
-                    self.future.clear()
+                # else: it was a plain click, not a move — leave the redo stack alone
             self._moving = None
             self._move_original = None
             self.update()
@@ -907,6 +987,7 @@ class Canvas(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.update()
+        self._sync_editor()
 
 
 def data_path() -> Path:
@@ -922,20 +1003,31 @@ def _valid_item(it) -> bool:
     if not isinstance(it, dict):
         return False
     t = it.get("type")
+
+    def nums(seq, n):
+        return isinstance(seq, list) and len(seq) == n and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) for v in seq)
+
+    def pts(seq):
+        return isinstance(seq, list) and len(seq) > 0 and all(nums(pt, 2) for pt in seq)
+
+    def num_field(name):
+        return name not in it or isinstance(it[name], (int, float))
+
     try:
         if t == "stroke":
-            return isinstance(it.get("points"), list) and len(it["points"]) > 0
-        if t == "text":
-            return isinstance(it.get("pos"), list) and isinstance(it.get("text"), str)
-        if t == "image":
-            return (isinstance(it.get("data"), str) and isinstance(it.get("pos"), list)
-                    and isinstance(it.get("size"), list) and len(it["size"]) == 2)
+            return pts(it.get("points")) and num_field("width")
         if t == "spray":
-            return isinstance(it.get("points"), list) and len(it["points"]) > 0
+            return pts(it.get("points")) and num_field("width") and num_field("radius")
+        if t == "text":
+            return nums(it.get("pos"), 2) and isinstance(it.get("text"), str) and num_field("size")
+        if t == "image":
+            return (isinstance(it.get("data"), str) and nums(it.get("pos"), 2)
+                    and nums(it.get("size"), 2))
         if t in ("rect", "ellipse"):
-            return isinstance(it.get("rect"), list) and len(it["rect"]) == 4
+            return nums(it.get("rect"), 4) and num_field("width")
         if t == "line":
-            return isinstance(it.get("p1"), list) and isinstance(it.get("p2"), list)
+            return nums(it.get("p1"), 2) and nums(it.get("p2"), 2) and num_field("width")
     except Exception:
         return False
     return False
@@ -980,6 +1072,7 @@ class MainWindow(QMainWindow):
     def __init__(self, store: Store):
         super().__init__()
         self.store = store
+        self._pending_fetches: list = []  # keeps _FetchSignals alive until its slot runs
         self.setWindowTitle("WHITEBOARD // BRAINSTORM")
         self.resize(1240, 800)
         self.canvas = Canvas(self)
@@ -1010,7 +1103,8 @@ class MainWindow(QMainWindow):
                 _it["color"] = LEGACY_INK_MAP[_it["color"]]
         view = data.get("view", {})
         try:
-            self.canvas.zoom = float(view.get("zoom", 1.0))
+            _z = float(view.get("zoom", 1.0))
+            self.canvas.zoom = _z if 0.05 <= _z <= 8.0 else 1.0
             off = view.get("offset", [0, 0])
             self.canvas.offset = QPointF(float(off[0]), float(off[1]))
         except Exception:
@@ -1025,10 +1119,10 @@ class MainWindow(QMainWindow):
         settings = data.get("settings", {})
         if settings.get("color") in LEGACY_INK_MAP:
             settings["color"] = LEGACY_INK_MAP[settings["color"]]
-        if settings.get("color"):
-            self.canvas.color = str(settings.get("color", DEFAULT_INK))
+        if isinstance(settings.get("color"), str) and QColor(settings["color"]).isValid():
+            self.canvas.color = settings["color"]
             self._refresh_swatches()
-        if isinstance(settings.get("bg"), str) and settings["bg"]:
+        if isinstance(settings.get("bg"), str) and QColor(settings["bg"]).isValid():
             # v1.1 default bg was blue-black; migrate that exact value to neutral charcoal
             self.canvas.bg = "#0c0c0e" if settings["bg"] == "#0a0e13" else settings["bg"]
         if settings.get("width"):
@@ -1162,6 +1256,7 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(self, "Clear board?", "Delete everything on the board?\n(undoable with Ctrl+Z)") == QMessageBox.StandardButton.Yes:
             self.canvas.clear_all()
             self.refresh_status()
+        self.canvas.setFocus()
 
     def export_png(self):
         if not self.canvas.items:
@@ -1184,7 +1279,8 @@ class MainWindow(QMainWindow):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.canvas.render_export(p, bb, scale)
         p.end()
-        img.save(path, "PNG")
+        if not img.save(path, "PNG"):
+            self.statusBar().showMessage("Export failed: could not write that file")
 
     # ---------- images: clipboard paste, URL fetch, file open ----------
     def paste_from_clipboard(self):
@@ -1206,8 +1302,18 @@ class MainWindow(QMainWindow):
     def fetch_image_url(self, url: str, at=None):
         self.statusBar().showMessage(f"Fetching image… {url}")
         signals = _FetchSignals()
-        signals.done.connect(lambda data, _u: self._on_fetched_image(data, at))
-        signals.failed.connect(lambda err: self.statusBar().showMessage(f"Image fetch failed: {err}"))
+        self._pending_fetches.append(signals)
+
+        def _done(data, _u, _sig=signals, _at=at):
+            self._pending_fetches.remove(_sig)
+            self._on_fetched_image(data, _at)
+
+        def _failed(err, _sig=signals):
+            self._pending_fetches.remove(_sig)
+            self.statusBar().showMessage(f"Image fetch failed: {err}")
+
+        signals.done.connect(_done)
+        signals.failed.connect(_failed)
         QThreadPool.globalInstance().start(_ImageFetch(url, signals))
 
     def _on_fetched_image(self, data: bytes, at=None):
@@ -1304,6 +1410,7 @@ def main(argv=None):
     app.setApplicationName(APP_NAME)
     window = MainWindow(Store(path))
     window.show()
+    window.canvas.setFocus()
     return app.exec()
 
 

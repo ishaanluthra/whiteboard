@@ -30,9 +30,15 @@ whiteboard --data PATH     # use PATH as the board file (tests/dev)
   Legacy ink `#232323` is remapped to `#e5e7eb` on load (`LEGACY_INK_MAP`), and a saved
   blue-black bg `#0a0e13` migrates to `#0c0c0e` — keep those when touching colors.
 - Text editing: ONE persistent `_TextEditor` widget, shown/hidden per edit (never
-  destroyed mid-event-loop — that aborted; see progress.md). Commit on focus-out,
-  Esc cancels (event filter), Enter = newline; canvas keyboard shortcuts never see
-  editor keystrokes because they live in `Canvas.keyPressEvent` and the editor takes focus.
+  destroyed mid-event-loop — that aborted; see progress.md). The box auto-grows to fit
+  content (`_fit_editor`, font-metrics based — do NOT trust the editor document's
+  `size()`, it reported 3px height for 3 lines offscreen), wraps only past 85% of the
+  canvas width, and stays anchored to its scene point through pan/zoom/resize
+  (`_sync_editor`). Enter = newline, Ctrl+Enter = done, Esc = cancel, click-away commits,
+  Ctrl++/Ctrl+-/Ctrl+wheel changes text size mid-edit (`_edit_size`). Editing existing
+  text puts the cursor at the end (no select-all) and preserves its color/size unless changed.
+  Canvas keyboard shortcuts never see editor keystrokes because they live in
+  `Canvas.keyPressEvent` and the editor takes focus. Switching tools commits an open edit.
 
 ## Controls
 
